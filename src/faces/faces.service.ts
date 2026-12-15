@@ -363,7 +363,7 @@ export class FacesService implements OnModuleInit {
     cursor?: string,
     page?: number,
   ): Promise<{
-    photos: { id: string; s3Key: string }[];
+    photos: { id: string; s3Key: string; url: string }[];
     nextCursor: string | null;
   }> {
     const skip = page ? (page - 1) * take : undefined;
@@ -387,7 +387,22 @@ export class FacesService implements OnModuleInit {
 
     const nextCursor = hasMore ? photos[photos.length - 1].id : null;
 
-    return { photos, nextCursor };
+    // Signed URLs so a scanner without R2 keys (the desktop app) can download them.
+    const bucket =
+      process.env.R2_BUCKET_NAME || process.env.AWS_S3_BUCKET || '';
+    const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner');
+    const withUrls = await Promise.all(
+      photos.map(async (p) => ({
+        ...p,
+        url: await getSignedUrl(
+          this.s3,
+          new GetObjectCommand({ Bucket: bucket, Key: p.s3Key }),
+          stableSigning(),
+        ),
+      })),
+    );
+
+    return { photos: withUrls, nextCursor };
   }
 
   async getConfirmedEncodings(
