@@ -186,7 +186,8 @@ describe('faces: who gets named without asking', () => {
     const add = (data: object) =>
       prisma.photo.create({
         data: {
-          s3Key: `fotos/${userId}/2026/12-Diciembre/${randomUUID()}.jpg`,
+          // As in production: the id in the key is not the owner's.
+          s3Key: `fotos/${randomUUID()}/2026/12-Diciembre/2026-12-14_153000_${randomUUID().slice(0, 8)}.jpg`,
           url: 'x',
           filename: 'IMG_1.jpg',
           mimeType: 'image/jpeg',
@@ -208,14 +209,11 @@ describe('faces: who gets named without asking', () => {
           filename: 'IMG_1.jpg',
           size: 123,
           contentHash: 'abc',
-          path: mine.s3Key.replace(`/${userId}/`, '/'),
+          path: `fotos/2026/12-Diciembre/${mine.s3Key.split('/').pop()}`,
         },
       ],
       nextToken: null,
     });
-    expect(res.body.photos[0].path).toMatch(
-      /^fotos\/2026\/12-Diciembre\/[\w-]+\.jpg$/,
-    );
 
     // The link to download it is asked for one photo at a time.
     const link = await api('get', `/photos/${mine.id}`).expect(200);

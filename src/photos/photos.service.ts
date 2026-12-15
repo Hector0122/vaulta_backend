@@ -584,7 +584,8 @@ export class PhotosService implements OnModuleInit {
     return {
       photos: photos.map(({ s3Key, ...p }) => ({
         ...p,
-        path: s3Key.replace(`/${userId}/`, '/'),
+        // The id in the key is not always the owner's (the bulk load of the backup used another), so any id is dropped.
+        path: s3Key.replace(/^([^/]+)\/[0-9a-f-]{36}\//, '$1/'),
       })),
       nextToken: photos.length === take ? photos[photos.length - 1].id : null,
     };
