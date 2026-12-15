@@ -1,18 +1,24 @@
 import { Injectable, Inject, Logger, OnModuleInit } from '@nestjs/common';
 import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { PrismaService } from '../prisma.service';
 import { S3_CLIENT, stableSigning } from '../common/s3.provider';
 import { spawn } from 'child_process';
-import { Worker } from 'worker_threads';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 
 import { FACE_DETECT_CONCURRENCY } from '../common/constants';
+import {
+  SUGGEST_THRESHOLD,
+  mapYielding,
+  matchPerson,
+  rankPeople,
+} from './match';
 
 const MODELS_DIR = path.join(process.cwd(), 'models', 'face-api');
-const MATCH_THRESHOLD = 0.45;
-const MATCH_RATIO = 1.2;
+const FIND_MORE_MAX = 500;
+const UNTOUCHED = { personName: null, confirmed: false, ignored: false };
 
 export interface DetectedFace {
   encoding: number[];
@@ -236,6 +242,7 @@ export class FacesService implements OnModuleInit {
       return 0;
     }
 
+    const { people } = await this.getConfirmedEncodings(userId);
     await this.prisma.$transaction(async (tx) => {
       await tx.face.deleteMany({ where: { photoId } });
       await tx.photo.update({
@@ -244,67 +251,11 @@ export class FacesService implements OnModuleInit {
       });
 
       await tx.face.createMany({
-        data: faces.map((f) => ({
-          photoId,
-          encoding: f.encoding,
-          boxX: f.boxX,
-          boxY: f.boxY,
-          boxWidth: f.boxWidth,
-          boxHeight: f.boxHeight,
-        })),
+        data: faces.map((f) => {
+          const personName = matchPerson(f.encoding, people) ?? null;
+          return { photoId, ...f, personName, confirmed: !!personName };
+        }),
       });
-
-      const allExisting = await tx.face.findMany({
-        where: {
-          personName: { not: null },
-          confirmed: true,
-          photo: { userId },
-        },
-        select: { personName: true, encoding: true },
-      });
-
-      const personEncodings = new Map<string, number[][]>();
-      for (const ef of allExisting) {
-        if (!ef.personName) continue;
-        const encs = personEncodings.get(ef.personName) || [];
-        encs.push(ef.encoding as number[]);
-        personEncodings.set(ef.personName, encs);
-      }
-
-      if (personEncodings.size > 0) {
-        const newFaces = await tx.face.findMany({
-          where: { photoId, personName: null, ignored: false },
-        });
-
-        for (const face of newFaces) {
-          const encoding = face.encoding as number[];
-          const scores: { name: string; avgDist: number }[] = [];
-
-          for (const [name, encs] of personEncodings) {
-            let sum = 0;
-            for (const refEnc of encs) {
-              sum += this.euclideanDistance(encoding, refEnc);
-            }
-            scores.push({ name, avgDist: sum / encs.length });
-          }
-
-          scores.sort((a, b) => a.avgDist - b.avgDist);
-
-          if (scores.length === 0) continue;
-          const best = scores[0];
-          if (best.avgDist >= MATCH_THRESHOLD) continue;
-
-          if (scores.length >= 2) {
-            const second = scores[1];
-            if (second.avgDist / best.avgDist < MATCH_RATIO) continue;
-          }
-
-          await tx.face.update({
-            where: { id: face.id },
-            data: { personName: best.name, confirmed: true },
-          });
-        }
-      }
     });
 
     return faces.length;
@@ -390,7 +341,6 @@ export class FacesService implements OnModuleInit {
     // Signed URLs so a scanner without R2 keys (the desktop app) can download them.
     const bucket =
       process.env.R2_BUCKET_NAME || process.env.AWS_S3_BUCKET || '';
-    const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner');
     const withUrls = await Promise.all(
       photos.map(async (p) => ({
         ...p,
@@ -407,11 +357,12 @@ export class FacesService implements OnModuleInit {
 
   async getConfirmedEncodings(
     userId: string,
+    onlyPerson?: string,
   ): Promise<{ people: { personName: string; encodings: number[][] }[] }> {
     const faces = await this.prisma.face.findMany({
       where: {
         photo: { userId, deletedAt: null, private: false },
-        personName: { not: null },
+        personName: onlyPerson ?? { not: null },
         confirmed: true,
         ignored: false,
       },
@@ -452,6 +403,7 @@ export class FacesService implements OnModuleInit {
   ): Promise<{ processed: number; facesFound: number }> {
     let processed = 0;
     let facesFound = 0;
+    const { people } = await this.getConfirmedEncodings(userId);
 
     for (const result of results) {
       await this.prisma.$transaction(async (tx) => {
@@ -463,13 +415,8 @@ export class FacesService implements OnModuleInit {
 
         // A rescan replaces only untouched detections: faces the user named,
         // confirmed or ignored stay, and new detections on top of them are dropped.
-        const isUntouched = {
-          personName: null,
-          confirmed: false,
-          ignored: false,
-        };
         await tx.face.deleteMany({
-          where: { photoId: result.photoId, ...isUntouched },
+          where: { photoId: result.photoId, ...UNTOUCHED },
         });
         const kept = await tx.face.findMany({
           where: { photoId: result.photoId },
@@ -487,16 +434,20 @@ export class FacesService implements OnModuleInit {
         if (newFaces.length === 0) return;
 
         await tx.face.createMany({
-          data: newFaces.map((f) => ({
-            photoId: result.photoId,
-            encoding: f.encoding,
-            boxX: f.boxX,
-            boxY: f.boxY,
-            boxWidth: f.boxWidth,
-            boxHeight: f.boxHeight,
-            personName: f.personName || null,
-            confirmed: !!f.personName,
-          })),
+          data: newFaces.map((f) => {
+            const personName =
+              f.personName || matchPerson(f.encoding, people) || null;
+            return {
+              photoId: result.photoId,
+              encoding: f.encoding,
+              boxX: f.boxX,
+              boxY: f.boxY,
+              boxWidth: f.boxWidth,
+              boxHeight: f.boxHeight,
+              personName,
+              confirmed: !!personName,
+            };
+          }),
         });
 
         facesFound += newFaces.length;
@@ -553,7 +504,6 @@ export class FacesService implements OnModuleInit {
 
     const bucket =
       process.env.R2_BUCKET_NAME || process.env.AWS_S3_BUCKET || '';
-    const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner');
 
     return Promise.all(
       Array.from(byPerson.entries()).map(async ([name, data]) => {
@@ -601,47 +551,19 @@ export class FacesService implements OnModuleInit {
       take: 200,
     });
 
-    const confirmedFaces = await this.prisma.face.findMany({
-      where: {
-        photo: { userId, deletedAt: null, private: false },
-        personName: { not: null },
-        confirmed: true,
-        ignored: false,
-      },
-      select: { personName: true, encoding: true },
-      take: 2000,
-    });
-
-    const personEncodings = new Map<string, number[][]>();
-    for (const f of confirmedFaces) {
-      if (!f.personName) continue;
-      const encs = personEncodings.get(f.personName) || [];
-      encs.push(f.encoding as number[]);
-      personEncodings.set(f.personName, encs);
-    }
+    const { people } = await this.getConfirmedEncodings(userId);
+    const suggested = await mapYielding(faces, (f) =>
+      rankPeople(f.encoding as number[], people)
+        .filter((r) => r.distance < SUGGEST_THRESHOLD)
+        .slice(0, 3),
+    );
 
     const bucket =
       process.env.R2_BUCKET_NAME || process.env.AWS_S3_BUCKET || '';
 
-    const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner');
     const results = await Promise.all(
-      faces.map(async (f) => {
-        const encoding = f.encoding as number[];
-        const allSuggestions: { personName: string; distance: number }[] = [];
-
-        for (const [name, encs] of personEncodings) {
-          let sum = 0;
-          for (const refEnc of encs) {
-            sum += this.euclideanDistance(encoding, refEnc);
-          }
-          const avgDist = sum / encs.length;
-          if (avgDist < MATCH_THRESHOLD) {
-            allSuggestions.push({ personName: name, distance: avgDist });
-          }
-        }
-
-        allSuggestions.sort((a, b) => a.distance - b.distance);
-        const suggestions = allSuggestions.slice(0, 3);
+      faces.map(async (f, i) => {
+        const suggestions = suggested[i];
 
         const thumbKey = f.photo.thumbS3Key || f.photo.s3Key;
         const uri = await getSignedUrl(
@@ -686,7 +608,6 @@ export class FacesService implements OnModuleInit {
 
     const bucket =
       process.env.R2_BUCKET_NAME || process.env.AWS_S3_BUCKET || '';
-    const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner');
 
     const results = await Promise.all(
       dbPhotos.map(async (photo) => {
@@ -740,6 +661,7 @@ export class FacesService implements OnModuleInit {
 
     let suggestedTag: string | null = null;
     if (data.confirmed && data.personName) {
+      void this.rematch(userId);
       const photo = await this.prisma.photo.findUnique({
         where: { id: face.photo.id },
         select: { tags: true },
@@ -794,45 +716,70 @@ export class FacesService implements OnModuleInit {
   ): Promise<
     { faceId: string; photoId: string; photoUri: string; distance: number }[]
   > {
-    const confirmedFaces = await this.prisma.face.findMany({
-      where: {
-        photo: { userId, deletedAt: null, private: false },
-        personName,
-        confirmed: true,
-        ignored: false,
-      },
-      select: { encoding: true },
-      take: 20,
-    });
+    const { people } = await this.getConfirmedEncodings(userId, personName);
+    if (people.length === 0) return [];
 
-    if (confirmedFaces.length === 0) return [];
-
-    const confirmedEncodings = confirmedFaces.map(
-      (f) => f.encoding as number[],
-    );
-
-    const BATCH_SIZE = 500;
-    let skip = 0;
-    let hasMore = true;
-
-    interface ScoredFace {
+    const matches: {
       id: string;
       photoId: string;
       photo: { thumbS3Key: string | null; s3Key: string };
       distance: number;
-    }
-    const allMatches: ScoredFace[] = [];
+    }[] = [];
+    await this.eachUnnamedBatch(userId, async (batch) => {
+      const distances = await mapYielding(
+        batch,
+        (f) => rankPeople(f.encoding as number[], people)[0].distance,
+      );
+      batch.forEach((f, i) => {
+        if (distances[i] < SUGGEST_THRESHOLD)
+          matches.push({
+            id: f.id,
+            photoId: f.photoId,
+            photo: f.photo,
+            distance: distances[i],
+          });
+      });
+    });
+    matches.sort((a, b) => a.distance - b.distance);
 
     const bucket =
       process.env.R2_BUCKET_NAME || process.env.AWS_S3_BUCKET || '';
 
-    while (hasMore) {
+    return Promise.all(
+      matches.slice(0, FIND_MORE_MAX).map(async (m) => ({
+        faceId: m.id,
+        photoId: m.photoId,
+        photoUri: await getSignedUrl(
+          this.s3,
+          new GetObjectCommand({
+            Bucket: bucket,
+            Key: m.photo.thumbS3Key || m.photo.s3Key,
+          }),
+          stableSigning(),
+        ),
+        distance: Math.round(m.distance * 1000) / 1000,
+      })),
+    );
+  }
+
+  private async eachUnnamedBatch(
+    userId: string,
+    fn: (
+      batch: {
+        id: string;
+        photoId: string;
+        encoding: unknown;
+        photo: { thumbS3Key: string | null; s3Key: string };
+      }[],
+    ) => Promise<void>,
+  ): Promise<void> {
+    let after: string | undefined;
+    for (;;) {
       const batch = await this.prisma.face.findMany({
         where: {
           photo: { userId, deletedAt: null, private: false },
-          confirmed: false,
-          ignored: false,
-          personName: null,
+          ...UNTOUCHED,
+          ...(after ? { id: { gt: after } } : {}),
         },
         select: {
           id: true,
@@ -840,83 +787,69 @@ export class FacesService implements OnModuleInit {
           encoding: true,
           photo: { select: { thumbS3Key: true, s3Key: true } },
         },
-        skip,
-        take: BATCH_SIZE,
+        orderBy: { id: 'asc' },
+        take: 500,
       });
+      if (batch.length === 0) return;
+      after = batch[batch.length - 1].id;
+      await fn(batch);
+    }
+  }
 
-      if (batch.length === 0) {
-        hasMore = false;
-        break;
-      }
-      skip += batch.length;
+  private rematching = new Map<
+    string,
+    { again: boolean; done: Promise<number> }
+  >();
 
-      const unconfirmedEncodings = batch.map((f) => f.encoding as number[]);
+  /**
+   * Names the faces waiting for review that clearly belong to someone already named.
+   * One pass at a time per user; a call during a pass runs another right after.
+   */
+  // shortcut: every pass compares all unnamed faces with all named ones; make it incremental if a pass takes minutes.
+  rematch(userId: string): Promise<number> {
+    const running = this.rematching.get(userId);
+    if (running) {
+      running.again = true;
+      return running.done;
+    }
+    const state = { again: false, done: Promise.resolve(0) };
+    state.done = this.rematchPass(userId)
+      .catch((err: Error) => {
+        this.logger.error(`Face rematch failed: ${err.message}`);
+        return 0;
+      })
+      .then(async (named) => {
+        this.rematching.delete(userId);
+        return state.again ? named + (await this.rematch(userId)) : named;
+      });
+    this.rematching.set(userId, state);
+    return state.done;
+  }
 
-      const matches = await this.runFindMoreWorker(
-        confirmedEncodings,
-        unconfirmedEncodings,
-        MATCH_THRESHOLD,
+  private async rematchPass(userId: string): Promise<number> {
+    const { people } = await this.getConfirmedEncodings(userId);
+    if (people.length === 0) return 0;
+    let named = 0;
+    await this.eachUnnamedBatch(userId, async (batch) => {
+      const names = await mapYielding(batch, (f) =>
+        matchPerson(f.encoding as number[], people),
       );
-
-      for (const m of matches) {
-        const face = batch[m.index];
-        allMatches.push({
-          id: face.id,
-          photoId: face.photoId,
-          photo: face.photo,
-          distance: m.distance,
+      const idsByName = new Map<string, string[]>();
+      batch.forEach((f, i) => {
+        const name = names[i];
+        if (name) idsByName.set(name, [...(idsByName.get(name) ?? []), f.id]);
+      });
+      for (const [personName, ids] of idsByName) {
+        const { count } = await this.prisma.face.updateMany({
+          where: { id: { in: ids }, ...UNTOUCHED },
+          data: { personName, confirmed: true },
         });
+        named += count;
       }
-    }
-
-    allMatches.sort((a, b) => a.distance - b.distance);
-
-    const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner');
-
-    return Promise.all(
-      allMatches.map(async (m) => {
-        const thumbKey = m.photo.thumbS3Key || m.photo.s3Key;
-        const uri = await getSignedUrl(
-          this.s3,
-          new GetObjectCommand({ Bucket: bucket, Key: thumbKey }),
-          stableSigning(),
-        );
-        return {
-          faceId: m.id,
-          photoId: m.photoId,
-          photoUri: uri,
-          distance: m.distance,
-        };
-      }),
-    );
-  }
-
-  private runFindMoreWorker(
-    confirmedEncodings: number[][],
-    unconfirmedEncodings: number[][],
-    threshold: number,
-  ): Promise<{ index: number; distance: number }[]> {
-    return new Promise((resolve, reject) => {
-      const worker = new Worker(path.join(__dirname, 'find-more.worker.js'), {
-        workerData: { confirmedEncodings, unconfirmedEncodings, threshold },
-      });
-      worker.on('message', (msg) => {
-        if (msg.error) reject(new Error(msg.error));
-        else resolve(msg);
-      });
-      worker.on('error', reject);
-      worker.on('exit', (code) => {
-        if (code !== 0) reject(new Error(`Worker exited with code ${code}`));
-      });
     });
-  }
-
-  private euclideanDistance(a: number[], b: number[]): number {
-    let sum = 0;
-    for (let i = 0; i < a.length && i < b.length; i++) {
-      sum += (a[i] - b[i]) ** 2;
-    }
-    return Math.sqrt(sum);
+    if (named > 0)
+      this.logger.log(`Face rematch named ${named} faces for user ${userId}`);
+    return named;
   }
 
   async cleanupPrivateFaces(userId: string): Promise<{ deleted: number }> {

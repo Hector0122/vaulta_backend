@@ -66,6 +66,7 @@ PersonalProject/
     │   │   ├── faces.module.ts
     │   │   ├── faces.controller.ts     # 13 endpoints: CRUD faces, people, photos by person, stats
     │   │   ├── faces.service.ts        # Detection via child process, euclidean grouping
+    │   │   ├── match.ts                # Who a face belongs to: mean distance to the person's 3 closest faces (not to all of them)
     │   │   ├── face-detect.mjs         # ESM child process: face-api + sharp image decode
     │   │   └── dto/
     │   │
@@ -182,6 +183,7 @@ adb reverse tcp:3000 tcp:3000
 - **Todos los bugs solventados**: ffmpeg en Railway, pantalla negra offline, auto-delete papelera, 401 en stream download
 - **Nuevos scripts**: `scripts/` — bulk-upload, clean-dups, clean-r2, count-r2, db-r2-diff
 - **Reconocimiento facial**: Detección de caras con face-api + sharp, descriptor FaceNet 128-dim, agrupación euclidiana, modelo `Face` en Prisma, detección desde la app de escritorio (`/faces/pending` → `/faces/ingest`; en el servidor al subir solo con `FACE_DETECT_ON_UPLOAD=true`), People Browser UI, búsqueda/filtro por persona, memorias por persona, stats faciales
+- **Reconocimiento por caras más parecidas**: `faces/match.ts` es la única regla (ingest, sugerencias, buscar más). El servidor nombra en `/faces/ingest` las caras que llegan sin nombre y, al nombrar una cara (`PATCH /faces/:id`), vuelve a revisar las pendientes (`rematch`). Pruebas con Postgres local: ver `test/faces.e2e-spec.ts`
 - **Quitar cara de foto**: `DELETE /faces/by-photo/:photoId?person=:name` — elimina una cara específica de una foto sin borrar la foto
 - **Respuesta album photos**: `GET /albums/:id/photos` devuelve `{ photos: [...], nextToken }` (objeto envuelto con paginación), no array plano
 - **Grid unificado**: PersonView, AlbumView y find-more modal usan el mismo patrón de grid — manual rows + `flex:1` + `aspectRatio:1` + `overflow:hidden`
