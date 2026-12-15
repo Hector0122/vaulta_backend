@@ -28,7 +28,8 @@ Desplegado en Railway.
 
 ## Cómo está resuelto
 
-- La **detección de rostros corre en un proceso hijo separado** (no dentro del proceso principal de Nest) porque la librería de reconocimiento facial y su runtime de ML no conviven bien con el resto del framework — mantiene el servidor principal responsivo mientras se procesan miles de fotos.
+- La **detección de rostros ya no corre al subir**: la app de escritorio pide las fotos pendientes (`GET /faces/pending`), detecta en la laptop y manda los resultados (`POST /faces/ingest`). Con `FACE_DETECT_ON_UPLOAD=true` el servidor vuelve a detectar al subir.
+- Cuando detecta el servidor, la **detección de rostros corre en un proceso hijo separado** (no dentro del proceso principal de Nest) porque la librería de reconocimiento facial y su runtime de ML no conviven bien con el resto del framework — mantiene el servidor principal responsivo mientras se procesan miles de fotos.
 - La **subida de fotos corre en un worker thread**: sube a R2, genera miniaturas y calcula un hash perceptual sin bloquear el hilo principal.
 - El **proveedor de almacenamiento es intercambiable** — el mismo código habla con Cloudflare R2 o con AWS S3 según la variable de entorno configurada, sin ramas de código separadas.
 - Los rostros se agrupan por **distancia euclidiana sobre descriptores de 128 dimensiones**, no por comparación exacta de imagen.

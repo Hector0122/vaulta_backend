@@ -130,6 +130,9 @@ export class PhotosService implements OnModuleInit {
   }
 
   private detectFacesInBackground(userId: string, photoIds: string[]) {
+    // Off by default: the desktop app scans pending photos (GET /faces/pending →
+    // POST /faces/ingest). Set FACE_DETECT_ON_UPLOAD=true to detect here again.
+    if (process.env.FACE_DETECT_ON_UPLOAD !== 'true') return;
     this.facesService
       .detectBatch(userId, photoIds)
       .catch((err: Error) =>
