@@ -168,9 +168,58 @@ describe('faces: who gets named without asking', () => {
     expect([...byId.keys()].sort()).toEqual([maybe, stranger].sort());
     expect(byId.get(maybe)).toEqual(['Heidi']);
     expect(byId.get(stranger)).toEqual([]);
+    // Enough to show just the face: the picture it was detected on and where it is.
+    for (const f of review.body) {
+      expect(f.box).toEqual(box);
+      expect(f.faceUri).toContain(`/fotos/${f.photoId}.jpg`);
+    }
 
     const more = await api('get', '/faces/find-more?person=Heidi').expect(200);
     expect(more.body.map((m: any) => m.faceId)).toEqual([maybe]);
+    expect(more.body[0]).toMatchObject({ box });
+    expect(more.body[0].faceUri).toContain(
+      `/fotos/${more.body[0].photoId}.jpg`,
+    );
+  });
+
+  it('lists what the desktop folder could be missing: own photos, not private nor deleted, with where each one goes', async () => {
+    const add = (data: object) =>
+      prisma.photo.create({
+        data: {
+          s3Key: `fotos/${userId}/2026/12-Diciembre/${randomUUID()}.jpg`,
+          url: 'x',
+          filename: 'IMG_1.jpg',
+          mimeType: 'image/jpeg',
+          size: 123,
+          userId,
+          ...data,
+        },
+      });
+    const mine = await add({ contentHash: 'abc' });
+    await add({ private: true });
+    await add({ deletedAt: new Date() });
+    await addPhoto(await addUser());
+
+    const res = await api('get', '/photos/backup-list').expect(200);
+    expect(res.body).toEqual({
+      photos: [
+        {
+          id: mine.id,
+          filename: 'IMG_1.jpg',
+          size: 123,
+          contentHash: 'abc',
+          path: mine.s3Key.replace(`/${userId}/`, '/'),
+        },
+      ],
+      nextToken: null,
+    });
+    expect(res.body.photos[0].path).toMatch(
+      /^fotos\/2026\/12-Diciembre\/[\w-]+\.jpg$/,
+    );
+
+    // The link to download it is asked for one photo at a time.
+    const link = await api('get', `/photos/${mine.id}`).expect(200);
+    expect(link.body.url).toContain(mine.s3Key);
   });
 
   it('does not name a face that is about as close to two people', async () => {
