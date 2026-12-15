@@ -1,0 +1,184 @@
+// Runs against a real Postgres that is NOT production:
+//   docker run -d --name vaulta-test-pg -e POSTGRES_PASSWORD=test -e POSTGRES_DB=vaulta_test -p 127.0.0.1:55432:5432 postgres:17-alpine
+//   export DATABASE_URL='postgresql://postgres:test@127.0.0.1:55432/vaulta_test?sslmode=disable'
+//   npx prisma migrate deploy && pnpm test:e2e
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { randomUUID } from 'crypto';
+import * as jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { AppModule } from '../src/app.module';
+import { FacesService } from '../src/faces/faces.service';
+import { PrismaService } from '../src/prisma.service';
+
+if (!/@(127\.0\.0\.1|localhost)[:/]/.test(process.env.DATABASE_URL ?? ''))
+  throw new Error('test:e2e only runs against a local DATABASE_URL');
+Object.assign(process.env, {
+  JWT_SECRET: 'test-secret',
+  R2_ACCOUNT_ID: 'test',
+  R2_ACCESS_KEY_ID: 'test',
+  R2_SECRET_ACCESS_KEY: 'test',
+  R2_BUCKET_NAME: 'test',
+});
+
+/** A 128-number face. Two faces of the same `base` are 4 × |delta difference| apart. */
+const enc = (base: number, delta = 0): number[] =>
+  Array.from({ length: 128 }, (_, i) => base + (i < 16 ? delta : 0));
+const box = { boxX: 0, boxY: 0, boxWidth: 100, boxHeight: 100 };
+const HEIDI = 0.5;
+const STRANGER = 0.9;
+
+describe('faces: who gets named without asking', () => {
+  let app: INestApplication;
+  let prisma: PrismaService;
+  let userId: string;
+  let token: string;
+
+  const api = (method: 'get' | 'post' | 'patch', path: string) =>
+    request(app.getHttpServer())
+      [method](path)
+      .set('Authorization', `Bearer ${token}`);
+
+  async function addUser(): Promise<string> {
+    const id = randomUUID();
+    await prisma.user.create({
+      data: { id, email: `${id}@test.local`, name: 'Test', password: 'x' },
+    });
+    return id;
+  }
+
+  async function addPhoto(owner = userId): Promise<string> {
+    const id = randomUUID();
+    await prisma.photo.create({
+      data: {
+        id,
+        s3Key: `fotos/${id}.jpg`,
+        url: 'x',
+        filename: `${id}.jpg`,
+        mimeType: 'image/jpeg',
+        size: 1,
+        userId: owner,
+      },
+    });
+    return id;
+  }
+
+  async function addFace(
+    encoding: number[],
+    data: { personName?: string; ignored?: boolean; owner?: string } = {},
+  ): Promise<string> {
+    const face = await prisma.face.create({
+      data: {
+        photoId: await addPhoto(data.owner),
+        encoding,
+        ...box,
+        personName: data.personName,
+        confirmed: !!data.personName,
+        ignored: data.ignored,
+      },
+    });
+    return face.id;
+  }
+
+  const nameOf = async (faceId: string) =>
+    (await prisma.face.findUniqueOrThrow({ where: { id: faceId } })).personName;
+
+  beforeAll(async () => {
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    app = module.createNestApplication();
+    await app.init();
+    prisma = app.get(PrismaService);
+  });
+
+  beforeEach(async () => {
+    userId = await addUser();
+    token = jwt.sign({ sub: userId }, 'test-secret');
+  });
+
+  afterAll(() => app.close());
+
+  it('a scanned face is named from the few photos it looks like, even if the person has many varied ones', async () => {
+    // 40 photos spread 0.4 apart each step: the average of all is far from any single face.
+    for (let i = 0; i < 40; i++)
+      await addFace(enc(0.1, i * 0.1), { personName: 'Héctor' });
+    const photoId = await addPhoto();
+
+    await api('post', '/faces/ingest')
+      .send({
+        results: [
+          {
+            photoId,
+            faces: [
+              { encoding: enc(0.1, 1.01), ...box },
+              { encoding: enc(STRANGER), ...box, boxX: 500 },
+            ],
+          },
+        ],
+      })
+      .expect(200, { processed: 1, facesFound: 2 });
+
+    const faces = await prisma.face.findMany({
+      where: { photoId },
+      orderBy: { boxX: 'asc' },
+    });
+    expect(faces.map((f) => [f.personName, f.confirmed])).toEqual([
+      ['Héctor', true],
+      [null, false],
+    ]);
+    const photo = await prisma.photo.findUniqueOrThrow({
+      where: { id: photoId },
+    });
+    expect(photo.facesScannedAt).not.toBeNull();
+  });
+
+  it('naming one face names the clear ones waiting for review, and nothing else', async () => {
+    const first = await addFace(enc(HEIDI));
+    const same1 = await addFace(enc(HEIDI, 0.01));
+    const same2 = await addFace(enc(HEIDI, 0.02));
+    const maybe = await addFace(enc(HEIDI, 0.14)); // looks like her, not enough to name alone
+    const ignored = await addFace(enc(HEIDI, 0.01), { ignored: true });
+    const stranger = await addFace(enc(STRANGER));
+    const otherUser = await addFace(enc(HEIDI, 0.01), {
+      owner: await addUser(),
+    });
+
+    await api('patch', `/faces/${first}`)
+      .send({ personName: 'Heidi', confirmed: true })
+      .expect(200);
+    await app.get(FacesService).rematch(userId);
+
+    expect(await nameOf(same1)).toBe('Heidi');
+    expect(await nameOf(same2)).toBe('Heidi');
+    for (const id of [maybe, ignored, stranger, otherUser])
+      expect(await nameOf(id)).toBeNull();
+
+    const people = await api('get', '/faces/people').expect(200);
+    expect(people.body).toMatchObject([{ name: 'Heidi', faceCount: 3 }]);
+
+    // What is left for review: the doubtful one comes with her name as a suggestion.
+    const review = await api('get', '/faces/unconfirmed').expect(200);
+    const byId = new Map<string, string[]>(
+      review.body.map((f: any) => [
+        f.id,
+        f.suggestions.map((s: any) => s.personName),
+      ]),
+    );
+    expect([...byId.keys()].sort()).toEqual([maybe, stranger].sort());
+    expect(byId.get(maybe)).toEqual(['Heidi']);
+    expect(byId.get(stranger)).toEqual([]);
+
+    const more = await api('get', '/faces/find-more?person=Heidi').expect(200);
+    expect(more.body.map((m: any) => m.faceId)).toEqual([maybe]);
+  });
+
+  it('does not name a face that is about as close to two people', async () => {
+    await addFace(enc(HEIDI), { personName: 'Heidi' });
+    await addFace(enc(HEIDI, 0.02), { personName: 'Su hermana' });
+    const between = await addFace(enc(HEIDI, 0.01));
+
+    expect(await app.get(FacesService).rematch(userId)).toBe(0);
+    expect(await nameOf(between)).toBeNull();
+  });
+});
