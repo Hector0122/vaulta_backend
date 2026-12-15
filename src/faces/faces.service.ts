@@ -527,11 +527,29 @@ export class FacesService implements OnModuleInit {
     ).then((results) => results.sort((a, b) => b.photoCount - a.photoCount));
   }
 
+  /** Where the face is: the picture it was detected on (at most 1024 px on its long side) and its box there. */
+  private async faceCrop(face: Box & { photo: { s3Key: string } }) {
+    const { boxX, boxY, boxWidth, boxHeight } = face;
+    return {
+      faceUri: await getSignedUrl(
+        this.s3,
+        new GetObjectCommand({
+          Bucket: process.env.R2_BUCKET_NAME || process.env.AWS_S3_BUCKET || '',
+          Key: face.photo.s3Key,
+        }),
+        stableSigning(),
+      ),
+      box: { boxX, boxY, boxWidth, boxHeight },
+    };
+  }
+
   async getUnconfirmed(userId: string): Promise<
     {
       id: string;
       photoId: string;
       photoUri: string | null;
+      faceUri: string;
+      box: Box;
       suggestions: { personName: string; distance: number }[];
     }[]
   > {
@@ -545,6 +563,10 @@ export class FacesService implements OnModuleInit {
         id: true,
         photoId: true,
         encoding: true,
+        boxX: true,
+        boxY: true,
+        boxWidth: true,
+        boxHeight: true,
         photo: { select: { id: true, thumbS3Key: true, s3Key: true } },
       },
       orderBy: { createdAt: 'desc' },
@@ -571,7 +593,13 @@ export class FacesService implements OnModuleInit {
           new GetObjectCommand({ Bucket: bucket, Key: thumbKey }),
           stableSigning(),
         );
-        return { id: f.id, photoId: f.photoId, photoUri: uri, suggestions };
+        return {
+          id: f.id,
+          photoId: f.photoId,
+          photoUri: uri,
+          ...(await this.faceCrop(f)),
+          suggestions,
+        };
       }),
     );
 
@@ -714,17 +742,24 @@ export class FacesService implements OnModuleInit {
     userId: string,
     personName: string,
   ): Promise<
-    { faceId: string; photoId: string; photoUri: string; distance: number }[]
+    {
+      faceId: string;
+      photoId: string;
+      photoUri: string;
+      faceUri: string;
+      box: Box;
+      distance: number;
+    }[]
   > {
     const { people } = await this.getConfirmedEncodings(userId, personName);
     if (people.length === 0) return [];
 
-    const matches: {
+    const matches: (Box & {
       id: string;
       photoId: string;
       photo: { thumbS3Key: string | null; s3Key: string };
       distance: number;
-    }[] = [];
+    })[] = [];
     await this.eachUnnamedBatch(userId, async (batch) => {
       const distances = await mapYielding(
         batch,
@@ -732,12 +767,7 @@ export class FacesService implements OnModuleInit {
       );
       batch.forEach((f, i) => {
         if (distances[i] < SUGGEST_THRESHOLD)
-          matches.push({
-            id: f.id,
-            photoId: f.photoId,
-            photo: f.photo,
-            distance: distances[i],
-          });
+          matches.push({ ...f, distance: distances[i] });
       });
     });
     matches.sort((a, b) => a.distance - b.distance);
@@ -757,6 +787,7 @@ export class FacesService implements OnModuleInit {
           }),
           stableSigning(),
         ),
+        ...(await this.faceCrop(m)),
         distance: Math.round(m.distance * 1000) / 1000,
       })),
     );
@@ -765,12 +796,12 @@ export class FacesService implements OnModuleInit {
   private async eachUnnamedBatch(
     userId: string,
     fn: (
-      batch: {
+      batch: (Box & {
         id: string;
         photoId: string;
         encoding: unknown;
         photo: { thumbS3Key: string | null; s3Key: string };
-      }[],
+      })[],
     ) => Promise<void>,
   ): Promise<void> {
     let after: string | undefined;
@@ -785,6 +816,10 @@ export class FacesService implements OnModuleInit {
           id: true,
           photoId: true,
           encoding: true,
+          boxX: true,
+          boxY: true,
+          boxWidth: true,
+          boxHeight: true,
           photo: { select: { thumbS3Key: true, s3Key: true } },
         },
         orderBy: { id: 'asc' },

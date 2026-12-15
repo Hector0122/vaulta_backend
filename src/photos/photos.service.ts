@@ -559,6 +559,37 @@ export class PhotosService implements OnModuleInit {
     return result;
   }
 
+  /**
+   * What the desktop app needs to tell which cloud files its folder is missing: no links (they are
+   * asked one by one when downloading). `path` is where the file goes inside the folder.
+   */
+  async getBackupList(userId: string, cursor?: string, take = 1000) {
+    const photos = await this.prisma.photo.findMany({
+      where: {
+        userId,
+        deletedAt: null,
+        private: false,
+        ...(cursor ? { id: { gt: cursor } } : {}),
+      },
+      select: {
+        id: true,
+        s3Key: true,
+        filename: true,
+        size: true,
+        contentHash: true,
+      },
+      orderBy: { id: 'asc' },
+      take,
+    });
+    return {
+      photos: photos.map(({ s3Key, ...p }) => ({
+        ...p,
+        path: s3Key.replace(`/${userId}/`, '/'),
+      })),
+      nextToken: photos.length === take ? photos[photos.length - 1].id : null,
+    };
+  }
+
   async getStats(userId: string) {
     const [
       photoCount,

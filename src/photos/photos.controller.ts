@@ -151,6 +151,14 @@ export class PhotosController {
     );
   }
 
+  @Get('photos/backup-list')
+  async getBackupList(
+    @CurrentUser() user: { id: string },
+    @Query('pageToken') pageToken?: string,
+  ) {
+    return this.photosService.getBackupList(user.id, pageToken);
+  }
+
   @Get('photos/stats')
   async getPhotoStats(@CurrentUser() user: { id: string }) {
     return this.photosService.getStats(user.id);
