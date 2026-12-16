@@ -41,3 +41,6 @@ firebase-service-account.json
 
 
 scan-state.json
+
+# Reportes de scripts/bulk-upload.ts (rutas de fotos personales)
+bulk-upload_*.csv
