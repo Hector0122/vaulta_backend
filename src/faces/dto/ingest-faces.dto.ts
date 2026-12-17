@@ -3,18 +3,26 @@ import {
   IsString,
   IsNumber,
   IsOptional,
-  ArrayMinSize,
-  ArrayMaxSize,
+  ValidateBy,
   Min,
   ValidateNested,
   ArrayNotEmpty,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
+/** 128 = old face-api engine, 512 = new ArcFace engine. */
+const ENCODING_SIZES = [128, 512];
+
 class FaceResultDto {
   @IsArray()
-  @ArrayMinSize(128)
-  @ArrayMaxSize(128)
+  @ValidateBy({
+    name: 'encodingSize',
+    validator: {
+      validate: (v: unknown) =>
+        Array.isArray(v) && ENCODING_SIZES.includes(v.length),
+      defaultMessage: () => 'encoding must have 128 or 512 numbers',
+    },
+  })
   @IsNumber({}, { each: true })
   encoding: number[];
 
