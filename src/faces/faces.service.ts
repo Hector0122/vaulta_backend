@@ -9,16 +9,14 @@ import * as path from 'path';
 import * as os from 'os';
 
 import { FACE_DETECT_CONCURRENCY } from '../common/constants';
-import {
-  SUGGEST_THRESHOLD,
-  mapYielding,
-  matchPerson,
-  rankPeople,
-} from './match';
+import { limitsFor, mapYielding, matchPerson, rankPeople } from './match';
 
 const MODELS_DIR = path.join(process.cwd(), 'models', 'face-api');
 const FIND_MORE_MAX = 500;
 const UNTOUCHED = { personName: null, confirmed: false, ignored: false };
+// Paused by default: names given while the app showed whole photos mixed people under one name,
+// and naming from the closest faces spreads those mistakes. Matches are still offered as suggestions.
+const autoName = (): boolean => process.env.FACE_AUTO_NAME === 'true';
 
 export interface DetectedFace {
   encoding: number[];
@@ -29,6 +27,8 @@ export interface DetectedFace {
 }
 
 type Box = { boxX: number; boxY: number; boxWidth: number; boxHeight: number };
+const sameEngine = (a: { encoding: unknown }, b: { encoding: number[] }) =>
+  (a.encoding as number[]).length === b.encoding.length;
 
 /** True when two face boxes are the same face (intersection over union > 0.3). */
 export function boxesOverlap(a: Box, b: Box): boolean {
@@ -42,6 +42,48 @@ export function boxesOverlap(a: Box, b: Box): boolean {
   const inter = w * h;
   const union = a.boxWidth * a.boxHeight + b.boxWidth * b.boxHeight - inter;
   return inter / union > 0.3;
+}
+
+/**
+ * Pairs faces kept from the old engine with the same face found by the new one, one to one.
+ * The old boxes are loose (often several times the face), so IoU misses; instead the new box
+ * must lie at least 60% inside the old one. Tighter, smaller fits win. Measured on 81 named
+ * faces of the real library: keeps 71, and the 10 left out were boxes on dogs, plates, clothes.
+ */
+export function pairByContainment<K extends Box, F extends Box>(
+  kept: K[],
+  found: F[],
+): [K, F][] {
+  const inside = (k: Box, f: Box) => {
+    const w =
+      Math.min(k.boxX + k.boxWidth, f.boxX + f.boxWidth) -
+      Math.max(k.boxX, f.boxX);
+    const h =
+      Math.min(k.boxY + k.boxHeight, f.boxY + f.boxHeight) -
+      Math.max(k.boxY, f.boxY);
+    return w > 0 && h > 0 ? (w * h) / (f.boxWidth * f.boxHeight) : 0;
+  };
+  const candidates = kept
+    .flatMap((k) =>
+      found.map((f) => ({
+        k,
+        f,
+        inside: inside(k, f),
+        ratio: (k.boxWidth * k.boxHeight) / (f.boxWidth * f.boxHeight),
+      })),
+    )
+    .filter((c) => c.inside >= 0.6)
+    .sort((a, b) => b.inside - a.inside || a.ratio - b.ratio);
+  const usedK = new Set<K>();
+  const usedF = new Set<F>();
+  const pairs: [K, F][] = [];
+  for (const c of candidates) {
+    if (usedK.has(c.k) || usedF.has(c.f)) continue;
+    usedK.add(c.k);
+    usedF.add(c.f);
+    pairs.push([c.k, c.f]);
+  }
+  return pairs;
 }
 
 @Injectable()
@@ -252,7 +294,8 @@ export class FacesService implements OnModuleInit {
 
       await tx.face.createMany({
         data: faces.map((f) => {
-          const personName = matchPerson(f.encoding, people) ?? null;
+          const personName =
+            (autoName() && matchPerson(f.encoding, people)) || null;
           return { photoId, ...f, personName, confirmed: !!personName };
         }),
       });
@@ -420,7 +463,14 @@ export class FacesService implements OnModuleInit {
         });
         const kept = await tx.face.findMany({
           where: { photoId: result.photoId },
-          select: { boxX: true, boxY: true, boxWidth: true, boxHeight: true },
+          select: {
+            id: true,
+            encoding: true,
+            boxX: true,
+            boxY: true,
+            boxWidth: true,
+            boxHeight: true,
+          },
         });
         await tx.photo.update({
           where: { id: result.photoId },
@@ -428,15 +478,36 @@ export class FacesService implements OnModuleInit {
         });
         processed++;
 
+        // Rescan with another engine: a named/ignored face keeps its name but takes the new
+        // measure and box. Old faces with no new face under them stay as they are, for review.
+        const pairs = pairByContainment(
+          kept.filter((k) => !result.faces.some((f) => sameEngine(k, f))),
+          result.faces,
+        );
+        for (const [k, f] of pairs) {
+          await tx.face.update({
+            where: { id: k.id },
+            data: {
+              encoding: f.encoding,
+              boxX: f.boxX,
+              boxY: f.boxY,
+              boxWidth: f.boxWidth,
+              boxHeight: f.boxHeight,
+            },
+          });
+        }
+        const taken = new Set(pairs.map(([, f]) => f));
         const newFaces = result.faces.filter(
-          (f) => !kept.some((k) => boxesOverlap(f, k)),
+          (f) => !taken.has(f) && !kept.some((k) => boxesOverlap(f, k)),
         );
         if (newFaces.length === 0) return;
 
         await tx.face.createMany({
           data: newFaces.map((f) => {
             const personName =
-              f.personName || matchPerson(f.encoding, people) || null;
+              f.personName ||
+              (autoName() && matchPerson(f.encoding, people)) ||
+              null;
             return {
               photoId: result.photoId,
               encoding: f.encoding,
@@ -576,7 +647,7 @@ export class FacesService implements OnModuleInit {
     const { people } = await this.getConfirmedEncodings(userId);
     const suggested = await mapYielding(faces, (f) =>
       rankPeople(f.encoding as number[], people)
-        .filter((r) => r.distance < SUGGEST_THRESHOLD)
+        .filter((r) => r.distance < limitsFor(f.encoding as number[]).suggest)
         .slice(0, 3),
     );
 
@@ -761,12 +832,14 @@ export class FacesService implements OnModuleInit {
       distance: number;
     })[] = [];
     await this.eachUnnamedBatch(userId, async (batch) => {
+      // Infinity: the person has no faces from this face's engine yet.
       const distances = await mapYielding(
         batch,
-        (f) => rankPeople(f.encoding as number[], people)[0].distance,
+        (f) =>
+          rankPeople(f.encoding as number[], people)[0]?.distance ?? Infinity,
       );
       batch.forEach((f, i) => {
-        if (distances[i] < SUGGEST_THRESHOLD)
+        if (distances[i] < limitsFor(f.encoding as number[]).suggest)
           matches.push({ ...f, distance: distances[i] });
       });
     });
@@ -842,6 +915,7 @@ export class FacesService implements OnModuleInit {
    */
   // shortcut: every pass compares all unnamed faces with all named ones; make it incremental if a pass takes minutes.
   rematch(userId: string): Promise<number> {
+    if (!autoName()) return Promise.resolve(0);
     const running = this.rematching.get(userId);
     if (running) {
       running.again = true;

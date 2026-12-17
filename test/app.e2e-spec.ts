@@ -19,6 +19,7 @@ Object.assign(process.env, {
   R2_ACCESS_KEY_ID: 'test',
   R2_SECRET_ACCESS_KEY: 'test',
   R2_BUCKET_NAME: 'test',
+  FACE_AUTO_NAME: 'true',
 });
 
 /** A 128-number face. Two faces of the same `base` are 4 × |delta difference| apart. */
@@ -220,6 +221,41 @@ describe('faces: who gets named without asking', () => {
     expect(link.body.url).toContain(mine.s3Key);
   });
 
+  it('with automatic naming paused (the default) nothing is named, but the match is still suggested', async () => {
+    process.env.FACE_AUTO_NAME = '';
+    try {
+      const first = await addFace(enc(HEIDI));
+      const same = await addFace(enc(HEIDI, 0.01));
+      await api('patch', `/faces/${first}`)
+        .send({ personName: 'Heidi', confirmed: true })
+        .expect(200);
+      expect(await app.get(FacesService).rematch(userId)).toBe(0);
+
+      const photoId = await addPhoto();
+      await api('post', '/faces/ingest')
+        .send({
+          results: [
+            { photoId, faces: [{ encoding: enc(HEIDI, 0.02), ...box }] },
+          ],
+        })
+        .expect(200);
+      const scanned = await prisma.face.findFirstOrThrow({
+        where: { photoId },
+      });
+
+      expect(await nameOf(same)).toBeNull();
+      expect(scanned.personName).toBeNull();
+      const review = await api('get', '/faces/unconfirmed').expect(200);
+      expect(
+        review.body.map((f: any) =>
+          f.suggestions.map((s: any) => s.personName),
+        ),
+      ).toEqual([['Heidi'], ['Heidi']]);
+    } finally {
+      process.env.FACE_AUTO_NAME = 'true';
+    }
+  });
+
   it('does not name a face that is about as close to two people', async () => {
     await addFace(enc(HEIDI), { personName: 'Heidi' });
     await addFace(enc(HEIDI, 0.02), { personName: 'Su hermana' });
@@ -227,5 +263,108 @@ describe('faces: who gets named without asking', () => {
 
     expect(await app.get(FacesService).rematch(userId)).toBe(0);
     expect(await nameOf(between)).toBeNull();
+  });
+
+  it('rescanning with the new engine moves each name to the new face under its old box, and touches nothing else', async () => {
+    const enc512 = (v: number) => Array.from({ length: 512 }, () => v);
+    const photoId = await addPhoto();
+    // Old engine: a loose box around Heidi's face, a named box on a dog, and one waiting for review.
+    const heidi = await prisma.face.create({
+      data: {
+        photoId,
+        encoding: enc(HEIDI),
+        boxX: 100,
+        boxY: 100,
+        boxWidth: 300,
+        boxHeight: 300,
+        personName: 'Heidi',
+        confirmed: true,
+      },
+    });
+    const dog = await prisma.face.create({
+      data: {
+        photoId,
+        encoding: enc(HEIDI),
+        boxX: 600,
+        boxY: 600,
+        boxWidth: 100,
+        boxHeight: 100,
+        personName: 'Heidi',
+        confirmed: true,
+      },
+    });
+    await prisma.face.create({
+      data: {
+        photoId,
+        encoding: enc(STRANGER),
+        boxX: 900,
+        boxY: 0,
+        boxWidth: 50,
+        boxHeight: 50,
+      },
+    });
+
+    await api('post', '/faces/ingest')
+      .send({
+        results: [
+          {
+            photoId,
+            faces: [
+              {
+                encoding: enc512(0.01),
+                boxX: 180,
+                boxY: 150,
+                boxWidth: 90,
+                boxHeight: 110,
+              },
+              {
+                encoding: enc512(0.02),
+                boxX: 900,
+                boxY: 0,
+                boxWidth: 40,
+                boxHeight: 40,
+              },
+            ],
+          },
+        ],
+      })
+      .expect(200, { processed: 1, facesFound: 1 });
+
+    const after = await prisma.face.findUniqueOrThrow({
+      where: { id: heidi.id },
+    });
+    expect([
+      after.personName,
+      after.confirmed,
+      after.boxX,
+      after.boxWidth,
+      (after.encoding as number[]).length,
+    ]).toEqual(['Heidi', true, 180, 90, 512]);
+    const dogAfter = await prisma.face.findUniqueOrThrow({
+      where: { id: dog.id },
+    });
+    expect([
+      dogAfter.personName,
+      (dogAfter.encoding as number[]).length,
+    ]).toEqual(['Heidi', 128]);
+    const unnamed = await prisma.face.findMany({
+      where: { photoId, personName: null },
+    });
+    expect(
+      unnamed.map((f) => [f.boxX, (f.encoding as number[]).length]),
+    ).toEqual([[900, 512]]);
+
+    await api('post', '/faces/ingest')
+      .send({
+        results: [
+          { photoId, faces: [{ encoding: Array(300).fill(0), ...box }] },
+        ],
+      })
+      .expect(400);
+
+    // "Buscar más" for someone with only old-engine faces: nothing to compare the new faces with, no crash.
+    await addFace(enc(0.1), { personName: 'Ana' });
+    const more = await api('get', '/faces/find-more?person=Ana').expect(200);
+    expect(more.body).toEqual([]);
   });
 });

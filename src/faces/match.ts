@@ -2,11 +2,20 @@
 // person, not with all of them: someone with hundreds of photos (ages, angles, light) is far
 // from their own average, so the more photos they had, the less the old average rule matched.
 
-/** Below this, and clearly closer than to anyone else, the face is named without asking. */
-export const MATCH_THRESHOLD = 0.45;
+/**
+ * Per engine, told apart by measure size. Below `match`, and clearly closer than to anyone else,
+ * the face is named without asking; below `suggest` it is only offered (review chips, "buscar más").
+ */
+const LIMITS: Record<number, { match: number; suggest: number }> = {
+  128: { match: 0.45, suggest: 0.55 }, // face-api
+  // ArcFace, unit vectors. Leave-one-out on 659 named faces of the real library (17 dic 2026): at 1.0
+  // 76% named right, 2% "wrong" (mostly faces misnamed in the base), 22% to review; at 1.2 the right
+  // person is the top suggestion 89% of the time. Recalibrate once names are cleaned up.
+  512: { match: 1.0, suggest: 1.2 },
+};
+export const limitsFor = (encoding: number[]) =>
+  LIMITS[encoding.length] ?? LIMITS[128];
 const MATCH_RATIO = 1.2;
-/** Below this it is only offered to the user (review chips, "buscar más"). */
-export const SUGGEST_THRESHOLD = 0.55;
 /** How many of a person's closest faces are averaged; more than one so a single wrong name does not spread. */
 const NEAREST = 3;
 
@@ -43,11 +52,16 @@ export function rankPeople(
   encoding: number[],
   people: KnownPerson[],
 ): Ranked[] {
+  // Old (128) and new (512) engine measures live side by side during the rescan; never compare across.
   return people
-    .filter((p) => p.encodings.length > 0)
     .map((p) => ({
       personName: p.personName,
-      distance: nearestMean(encoding, p.encodings),
+      refs: p.encodings.filter((r) => r.length === encoding.length),
+    }))
+    .filter((p) => p.refs.length > 0)
+    .map((p) => ({
+      personName: p.personName,
+      distance: nearestMean(encoding, p.refs),
     }))
     .sort((a, b) => a.distance - b.distance);
 }
@@ -58,7 +72,7 @@ export function matchPerson(
   people: KnownPerson[],
 ): string | undefined {
   const [best, second] = rankPeople(encoding, people);
-  if (!best || best.distance >= MATCH_THRESHOLD) return undefined;
+  if (!best || best.distance >= limitsFor(encoding).match) return undefined;
   if (second && second.distance / best.distance < MATCH_RATIO) return undefined;
   return best.personName;
 }

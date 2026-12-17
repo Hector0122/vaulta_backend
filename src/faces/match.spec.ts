@@ -51,4 +51,33 @@ describe('matchPerson', () => {
       'Luis',
     ]);
   });
+
+  it('uses the limits of the engine that made the face', () => {
+    const unit = (i: number) =>
+      Array.from({ length: 512 }, (_, k) => (k === i ? 1 : 0));
+    const ana = { personName: 'Ana', encodings: [unit(0)] };
+    // Two unit vectors at 90° are √2 ≈ 1.41 apart: too far for 512 too.
+    expect(matchPerson(unit(1), [ana])).toBeUndefined();
+    const close = unit(0).map((v, k) => (k === 1 ? 0.9 : v));
+    const n = Math.hypot(...close);
+    // ≈0.72 apart: names under the 512 limit (1.0), over the 128 one (0.45).
+    expect(
+      matchPerson(
+        close.map((v) => v / n),
+        [ana],
+      ),
+    ).toBe('Ana');
+  });
+
+  it('never compares old 128-number faces with new 512-number ones', () => {
+    const ana = { personName: 'Ana', encodings: [enc(0.1)] };
+    const new512 = Array.from({ length: 512 }, () => 0.1);
+    expect(rankPeople(new512, [ana])).toEqual([]);
+    expect(matchPerson(new512, [ana])).toBeUndefined();
+    expect(
+      matchPerson(new512, [
+        { personName: 'Ana', encodings: [enc(0.1), new512] },
+      ]),
+    ).toBe('Ana');
+  });
 });
