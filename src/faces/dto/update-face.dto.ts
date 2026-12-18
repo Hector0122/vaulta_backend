@@ -20,4 +20,8 @@ export class UpdateFaceDto {
   @IsOptional()
   @IsBoolean()
   ignored?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  checked?: boolean;
 }

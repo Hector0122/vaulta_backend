@@ -73,6 +73,11 @@ export class FacesController {
     return this.facesService.getUnconfirmed(user.id);
   }
 
+  @Get('doubtful')
+  async getDoubtful(@CurrentUser() user: { id: string }) {
+    return this.facesService.getDoubtful(user.id);
+  }
+
   @Get('people')
   async getPeople(@CurrentUser() user: { id: string }) {
     return this.facesService.getPeople(user.id);

@@ -77,6 +77,38 @@ export function matchPerson(
   return best.personName;
 }
 
+export interface NamedFace {
+  id: string;
+  photoId: string;
+  personName: string;
+  encoding: number[];
+}
+
+/**
+ * Who this named face looks more like than its own name, judged against everyone's faces in
+ * other photos (the same photo would let a face vouch for itself). Undefined when the name holds.
+ */
+export function betterName(
+  face: NamedFace,
+  named: NamedFace[],
+): string | undefined {
+  const byPerson = new Map<string, number[][]>();
+  for (const o of named) {
+    if (o.photoId === face.photoId) continue;
+    const refs = byPerson.get(o.personName) ?? [];
+    refs.push(o.encoding);
+    byPerson.set(o.personName, refs);
+  }
+  const [top] = rankPeople(
+    face.encoding,
+    [...byPerson].map(([personName, encodings]) => ({ personName, encodings })),
+  );
+  if (!top || top.personName === face.personName) return undefined;
+  return top.distance < limitsFor(face.encoding).suggest
+    ? top.personName
+    : undefined;
+}
+
 /** Runs fn over every item, letting other requests through every few milliseconds. */
 export async function mapYielding<T, R>(
   items: T[],

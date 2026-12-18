@@ -1,4 +1,4 @@
-import { matchPerson, rankPeople } from './match';
+import { betterName, matchPerson, rankPeople, type NamedFace } from './match';
 
 /** A 128-number face: `base` everywhere, shifted by `delta` in the first numbers. */
 const enc = (base: number, delta = 0): number[] =>
@@ -79,5 +79,49 @@ describe('matchPerson', () => {
         { personName: 'Ana', encodings: [enc(0.1), new512] },
       ]),
     ).toBe('Ana');
+  });
+});
+
+describe('betterName', () => {
+  let n = 0;
+  const face = (
+    personName: string,
+    encoding: number[],
+    photoId = `p${n++}`,
+  ): NamedFace => ({
+    id: `f${n++}`,
+    photoId,
+    personName,
+    encoding,
+  });
+  const dante = [0, 0.01, 0.02].map((d) => face('Dante', enc(0.5, d)));
+  const julieta = [0, 0.01, 0.02].map((d) => face('Julieta', enc(0.1, d)));
+
+  it('says who a misnamed face really looks like', () => {
+    const wrong = face('Julieta', enc(0.5, 0.005));
+    expect(betterName(wrong, [...dante, ...julieta, wrong])).toBe('Dante');
+  });
+
+  it('leaves a well named face alone', () => {
+    const right = face('Julieta', enc(0.1, 0.005));
+    expect(betterName(right, [...dante, ...julieta, right])).toBeUndefined();
+  });
+
+  it('does not doubt on the word of faces in the same photo', () => {
+    const wrong = face('Julieta', enc(0.5, 0.005), 'group');
+    const twins = (photoId: string) =>
+      [0, 0.01, 0.02].map((d) => face('Dante', enc(0.5, d), photoId));
+    expect(
+      betterName(wrong, [...julieta, wrong, ...twins('group')]),
+    ).toBeUndefined();
+    expect(betterName(wrong, [...julieta, wrong, ...twins('other')])).toBe(
+      'Dante',
+    );
+  });
+
+  it('does not offer someone who is not close enough to suggest', () => {
+    const stranger = face('Julieta', enc(0.3));
+    // 11.3 × 0.2 ≈ 2.3 from Dante and from Julieta's others: far past the 0.55 suggestion limit
+    expect(betterName(stranger, [...dante, stranger])).toBeUndefined();
   });
 });

@@ -95,6 +95,8 @@ model Face {
   personName  String?
   confirmed   Boolean  @default(false)
   ignored     Boolean  @default(false)
+  /// The user said the name is right although the engine doubts it ("Nombres dudosos").
+  checked     Boolean  @default(false)
   createdAt   DateTime @default(now())
 
   @@index([photoId])
