@@ -367,4 +367,52 @@ describe('faces: who gets named without asking', () => {
     const more = await api('get', '/faces/find-more?person=Ana').expect(200);
     expect(more.body).toEqual([]);
   });
+
+  it('lists the names the engine doubts, and each answer takes the face off the list in the data', async () => {
+    /** A 512-number face; two of the same `base` are 4 × |delta difference| apart. */
+    const e512 = (base: number, delta = 0) =>
+      Array.from({ length: 512 }, (_, i) => base + (i < 16 ? delta : 0));
+    for (const d of [0, 0.01, 0.02]) {
+      await addFace(e512(0.5, d), { personName: 'Dante' });
+      await addFace(e512(0.1, d), { personName: 'Julieta' });
+    }
+    const misnamed = await addFace(e512(0.5, 0.005), { personName: 'Julieta' });
+    const oldDog = await addFace(enc(0.3), { personName: 'Diegos' });
+    await addFace(enc(0.3), { personName: 'Diegos', ignored: true });
+    const someoneElses = await addUser();
+    await addFace(e512(0.5, 0.005), {
+      personName: 'Julieta',
+      owner: someoneElses,
+    });
+
+    const doubtful = async () =>
+      (await api('get', '/faces/doubtful').expect(200)).body.map(
+        (f: { id: string; personName: string; suggestion: string | null }) => [
+          f.id,
+          f.personName,
+          f.suggestion,
+        ],
+      );
+    expect(await doubtful()).toEqual(
+      expect.arrayContaining([
+        [misnamed, 'Julieta', 'Dante'],
+        [oldDog, 'Diegos', null],
+      ]),
+    );
+    expect(await doubtful()).toHaveLength(2);
+
+    await api('patch', `/faces/${misnamed}`)
+      .send({ personName: 'Dante', confirmed: true })
+      .expect(200);
+    await api('patch', `/faces/${oldDog}`).send({ checked: true }).expect(200);
+
+    expect(await doubtful()).toEqual([]);
+    expect(await nameOf(misnamed)).toBe('Dante');
+    const dog = await prisma.face.findUniqueOrThrow({ where: { id: oldDog } });
+    expect([dog.personName, dog.checked, dog.ignored]).toEqual([
+      'Diegos',
+      true,
+      false,
+    ]);
+  });
 });

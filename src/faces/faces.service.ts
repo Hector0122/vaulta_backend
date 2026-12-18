@@ -9,7 +9,13 @@ import * as path from 'path';
 import * as os from 'os';
 
 import { FACE_DETECT_CONCURRENCY } from '../common/constants';
-import { limitsFor, mapYielding, matchPerson, rankPeople } from './match';
+import {
+  betterName,
+  limitsFor,
+  mapYielding,
+  matchPerson,
+  rankPeople,
+} from './match';
 
 const MODELS_DIR = path.join(process.cwd(), 'models', 'face-api');
 const FIND_MORE_MAX = 500;
@@ -677,6 +683,68 @@ export class FacesService implements OnModuleInit {
     return results;
   }
 
+  /**
+   * Named faces the engine doubts, not yet checked by the user: `suggestion` is who the face looks
+   * more like; null means an old-engine face the new engine found nothing under (maybe not a face).
+   */
+  async getDoubtful(userId: string): Promise<
+    {
+      id: string;
+      photoId: string;
+      personName: string;
+      suggestion: string | null;
+      faceUri: string;
+      box: Box;
+    }[]
+  > {
+    const faces = (
+      await this.prisma.face.findMany({
+        where: {
+          photo: { userId, deletedAt: null, private: false },
+          personName: { not: null },
+          ignored: false,
+        },
+        select: {
+          id: true,
+          photoId: true,
+          personName: true,
+          encoding: true,
+          checked: true,
+          boxX: true,
+          boxY: true,
+          boxWidth: true,
+          boxHeight: true,
+          photo: { select: { s3Key: true } },
+        },
+      })
+    ).map((f) => ({
+      ...f,
+      personName: f.personName as string,
+      encoding: f.encoding as number[],
+    }));
+    const NEW_ENGINE = 512;
+    const doubts = await mapYielding(faces, (f) => {
+      if (f.checked) return undefined;
+      if (f.encoding.length !== NEW_ENGINE) return null;
+      return betterName(f, faces);
+    });
+    return Promise.all(
+      faces.flatMap((f, i) =>
+        doubts[i] === undefined
+          ? []
+          : [
+              this.faceCrop(f).then((crop) => ({
+                id: f.id,
+                photoId: f.photoId,
+                personName: f.personName,
+                suggestion: doubts[i] as string | null,
+                ...crop,
+              })),
+            ],
+      ),
+    );
+  }
+
   async getPhotosByPerson(
     userId: string,
     personName: string,
@@ -738,7 +806,12 @@ export class FacesService implements OnModuleInit {
   async updateFace(
     faceId: string,
     userId: string,
-    data: { personName?: string; confirmed?: boolean; ignored?: boolean },
+    data: {
+      personName?: string;
+      confirmed?: boolean;
+      ignored?: boolean;
+      checked?: boolean;
+    },
   ) {
     const face = await this.prisma.face.findUnique({
       where: { id: faceId },
@@ -755,6 +828,7 @@ export class FacesService implements OnModuleInit {
           : {}),
         ...(data.confirmed !== undefined ? { confirmed: data.confirmed } : {}),
         ...(data.ignored !== undefined ? { ignored: data.ignored } : {}),
+        ...(data.checked !== undefined ? { checked: data.checked } : {}),
       },
     });
 
