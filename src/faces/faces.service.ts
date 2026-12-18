@@ -16,6 +16,13 @@ import {
   matchPerson,
   rankPeople,
 } from './match';
+import {
+  GROUP_LIMIT,
+  MIN_GROUP,
+  centroid,
+  groupsFromRoots,
+  linkInWorker,
+} from './grouping';
 
 const MODELS_DIR = path.join(process.cwd(), 'models', 'face-api');
 const FIND_MORE_MAX = 500;
@@ -743,6 +750,184 @@ export class FacesService implements OnModuleInit {
             ],
       ),
     );
+  }
+
+  /** Per user: the last grouping and every unnamed face it looked at (so new faces are noticed). */
+  private groupCache = new Map<
+    string,
+    { seen: Set<string>; groups: string[][] }
+  >();
+  private grouping = new Map<string, Promise<void>>();
+
+  /** Groups the unnamed faces again, in the background; one run per user at a time. */
+  private regroup(userId: string): Promise<void> {
+    const running = this.grouping.get(userId);
+    if (running) return running;
+    const run = (async () => {
+      const DIM = 512; // only the new engine's faces are grouped
+      const seen = new Set<string>();
+      const ids: string[] = [];
+      const photo: number[] = [];
+      const photoIndex = new Map<string, number>();
+      const rows: Float32Array[] = [];
+      await this.eachUnnamedBatch(userId, (batch) => {
+        for (const f of batch) {
+          seen.add(f.id);
+          const e = f.encoding as number[];
+          if (e.length !== DIM) continue;
+          if (!photoIndex.has(f.photoId))
+            photoIndex.set(f.photoId, photoIndex.size);
+          ids.push(f.id);
+          photo.push(photoIndex.get(f.photoId)!);
+          rows.push(Float32Array.from(e));
+        }
+        return Promise.resolve();
+      });
+      const x = new Float32Array(ids.length * DIM);
+      rows.forEach((r, i) => x.set(r, i * DIM));
+      const t0 = Date.now();
+      const roots = await linkInWorker(
+        x,
+        Int32Array.from(photo),
+        DIM,
+        GROUP_LIMIT,
+      );
+      const groups = groupsFromRoots(ids, roots);
+      this.groupCache.set(userId, { seen, groups });
+      this.logger.log(
+        `Grouped ${ids.length} faces into ${groups.length} groups in ${Date.now() - t0} ms`,
+      );
+    })()
+      .catch((e) => this.logger.error(`Face grouping failed: ${e}`))
+      .finally(() => this.grouping.delete(userId));
+    this.grouping.set(userId, run);
+    return run;
+  }
+
+  /**
+   * "¿Quién es?": groups of unnamed faces that look alike, biggest first, each with one face to show
+   * and who it looks like. ready=false the first time, while the groups are being made (~2 min).
+   */
+  async getGroups(userId: string): Promise<{
+    ready: boolean;
+    updating: boolean;
+    groups: {
+      key: string;
+      size: number;
+      suggestion: string | null;
+      faceUri: string;
+      box: Box;
+    }[];
+  }> {
+    const current = new Set(
+      (
+        await this.prisma.face.findMany({
+          where: {
+            photo: { userId, deletedAt: null, private: false },
+            ...UNTOUCHED,
+          },
+          select: { id: true },
+        })
+      ).map((f) => f.id),
+    );
+    const cache = this.groupCache.get(userId);
+    if (!cache || [...current].some((id) => !cache.seen.has(id)))
+      void this.regroup(userId);
+    if (!cache) return { ready: false, updating: true, groups: [] };
+
+    // Faces named or ignored since the grouping leave their group; the rest of it stays.
+    const groups = cache.groups
+      .map((g) => g.filter((id) => current.has(id)))
+      .filter((g) => g.length >= MIN_GROUP)
+      .sort((a, b) => b.length - a.length);
+    const SAMPLE = 5;
+    const sample = new Map(
+      (
+        await this.prisma.face.findMany({
+          where: { id: { in: groups.flatMap((g) => g.slice(0, SAMPLE)) } },
+          select: {
+            id: true,
+            encoding: true,
+            boxX: true,
+            boxY: true,
+            boxWidth: true,
+            boxHeight: true,
+            photo: { select: { s3Key: true } },
+          },
+        })
+      ).map((f) => [f.id, f]),
+    );
+    const { people } = await this.getConfirmedEncodings(userId);
+    const suggestions = await mapYielding(groups, (g) => {
+      const c = centroid(
+        g.slice(0, SAMPLE).map((id) => sample.get(id)!.encoding as number[]),
+      );
+      const [top] = rankPeople(c, people);
+      return top && top.distance < limitsFor(c).suggest ? top.personName : null;
+    });
+    return {
+      ready: true,
+      updating: this.grouping.has(userId),
+      groups: await Promise.all(
+        groups.map(async (g, i) => ({
+          key: g[0],
+          size: g.length,
+          suggestion: suggestions[i],
+          ...(await this.faceCrop(sample.get(g[0])!)),
+        })),
+      ),
+    };
+  }
+
+  /** The unnamed faces of the group that holds `key` (any of its faces). */
+  async getGroupFaces(
+    userId: string,
+    key: string,
+  ): Promise<{ id: string; photoId: string; faceUri: string; box: Box }[]> {
+    const group = this.groupCache
+      .get(userId)
+      ?.groups.find((g) => g.includes(key));
+    if (!group) return [];
+    const faces = await this.prisma.face.findMany({
+      where: {
+        id: { in: group },
+        photo: { userId, deletedAt: null, private: false },
+        ...UNTOUCHED,
+      },
+      select: {
+        id: true,
+        photoId: true,
+        boxX: true,
+        boxY: true,
+        boxWidth: true,
+        boxHeight: true,
+        photo: { select: { s3Key: true } },
+      },
+      orderBy: { id: 'asc' },
+    });
+    return Promise.all(
+      faces.map(async (f) => ({
+        id: f.id,
+        photoId: f.photoId,
+        ...(await this.faceCrop(f)),
+      })),
+    );
+  }
+
+  /** Names (confirmed) or ignores many of the user's faces in one go. */
+  async updateMany(
+    userId: string,
+    ids: string[],
+    data: { personName?: string; ignored?: boolean },
+  ): Promise<{ updated: number }> {
+    const { count } = await this.prisma.face.updateMany({
+      where: { id: { in: ids }, photo: { userId } },
+      data: data.personName
+        ? { personName: data.personName, confirmed: true }
+        : { ignored: true },
+    });
+    if (data.personName) void this.rematch(userId);
+    return { updated: count };
   }
 
   async getPhotosByPerson(

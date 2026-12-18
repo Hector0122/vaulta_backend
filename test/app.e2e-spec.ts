@@ -415,4 +415,68 @@ describe('faces: who gets named without asking', () => {
       false,
     ]);
   });
+
+  it('groups unnamed faces by who they look like, and naming or ignoring a group reaches the data', async () => {
+    /** A 512-number unit vector along axis `who`, nudged along the last axis. */
+    const unit = (who: number, jitter = 0) => {
+      const v = Array.from({ length: 512 }, (_, k) => (k === who ? 1 : 0));
+      v[511] += jitter;
+      const n = Math.hypot(...v);
+      return v.map((x) => x / n);
+    };
+    for (const j of [0, 0.05, 0.1])
+      await addFace(unit(0, j), { personName: 'Heidi' });
+    const heidiLike = [
+      await addFace(unit(0, 0.02)),
+      await addFace(unit(0, 0.07)),
+      await addFace(unit(0, 0.12)),
+    ];
+    const stranger = [
+      await addFace(unit(1)),
+      await addFace(unit(1, 0.1)),
+      await addFace(unit(1, 0.2)),
+    ];
+    await addFace(unit(2)); // a pair is not a group
+    await addFace(unit(2, 0.1));
+    const notMine = await addFace(unit(0, 0.03), { owner: await addUser() });
+
+    const groups = async () => {
+      for (let i = 0; i < 50; i++) {
+        const { body } = await api('get', '/faces/groups').expect(200);
+        if (body.ready && !body.updating) return body.groups;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error('grouping never finished');
+    };
+    const first: { key: string; size: number; suggestion: string | null }[] =
+      await groups();
+    // Same size: their order is not fixed, so look them up by suggestion.
+    expect(first.map((g) => [g.size, g.suggestion]).sort()).toEqual([
+      [3, null],
+      [3, 'Heidi'],
+    ]);
+    const heidiKey = first.find((g) => g.suggestion === 'Heidi')!.key;
+    const faces = (await api('get', `/faces/groups/${heidiKey}`).expect(200))
+      .body;
+    expect(faces.map((f: { id: string }) => f.id).sort()).toEqual(
+      [...heidiLike].sort(),
+    );
+
+    // Named but one: the one left is no group anymore; someone else's face is not touched.
+    await api('post', '/faces/update-many')
+      .send({ ids: [heidiLike[0], heidiLike[1], notMine], personName: 'Heidi' })
+      .expect(200, { updated: 2 });
+    expect(await nameOf(heidiLike[0])).toBe('Heidi');
+    expect(await nameOf(heidiLike[2])).toBeNull();
+    expect(await nameOf(notMine)).toBeNull();
+    await api('post', '/faces/update-many').send({ ids: stranger }).expect(400);
+    await api('post', '/faces/update-many')
+      .send({ ids: stranger, ignored: true })
+      .expect(200, { updated: 3 });
+    const ignored = await prisma.face.findMany({
+      where: { id: { in: stranger } },
+    });
+    expect(ignored.every((f) => f.ignored && f.personName === null)).toBe(true);
+    expect(await groups()).toEqual([]);
+  });
 });

@@ -14,6 +14,7 @@ import {
 import { CurrentUser } from '../auth/current-user.decorator';
 import { FacesService } from './faces.service';
 import { UpdateFaceDto } from './dto/update-face.dto';
+import { UpdateManyFacesDto } from './dto/update-many-faces.dto';
 import { MergePeopleDto } from './dto/merge-people.dto';
 import { IngestFacesDto } from './dto/ingest-faces.dto';
 import { sanitize } from '../common/sanitize';
@@ -76,6 +77,34 @@ export class FacesController {
   @Get('doubtful')
   async getDoubtful(@CurrentUser() user: { id: string }) {
     return this.facesService.getDoubtful(user.id);
+  }
+
+  @Get('groups')
+  async getGroups(@CurrentUser() user: { id: string }) {
+    return this.facesService.getGroups(user.id);
+  }
+
+  @Get('groups/:key')
+  async getGroupFaces(
+    @CurrentUser() user: { id: string },
+    @Param('key') key: string,
+  ) {
+    return this.facesService.getGroupFaces(user.id, key);
+  }
+
+  @Post('update-many')
+  @HttpCode(HttpStatus.OK)
+  async updateMany(
+    @CurrentUser() user: { id: string },
+    @Body() dto: UpdateManyFacesDto,
+  ) {
+    const personName = dto.personName && sanitize(dto.personName, 50);
+    if (!personName && dto.ignored !== true)
+      throw new BadRequestException('personName or ignored: true is required');
+    return this.facesService.updateMany(user.id, dto.ids, {
+      personName: personName || undefined,
+      ignored: dto.ignored,
+    });
   }
 
   @Get('people')
