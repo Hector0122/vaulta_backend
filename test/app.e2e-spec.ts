@@ -9,6 +9,7 @@ import * as jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { FacesService } from '../src/faces/faces.service';
+import * as kernel from '../src/faces/kernel';
 import { PrismaService } from '../src/prisma.service';
 
 if (!/@(127\.0\.0\.1|localhost)[:/]/.test(process.env.DATABASE_URL ?? ''))
@@ -478,5 +479,173 @@ describe('faces: who gets named without asking', () => {
     });
     expect(ignored.every((f) => f.ignored && f.personName === null)).toBe(true);
     expect(await groups()).toEqual([]);
+  });
+
+  describe('automatic naming in the background', () => {
+    /** A 512-number face (worked out in workers); two of the same `base` are 4 × |delta difference| apart. */
+    const wide = (base: number, delta = 0) =>
+      Array.from({ length: 512 }, (_, i) => base + (i < 16 ? delta : 0));
+    const pending = async (id = userId) =>
+      (await prisma.user.findUniqueOrThrow({ where: { id } })).rematchPending;
+    const name = (id: string, personName: string) =>
+      api('patch', `/faces/${id}`)
+        .send({ personName, confirmed: true })
+        .expect(200);
+    /** Runs `fn` once, after the workers finish and before their answer is used. */
+    const whileCalculating = (fn: () => Promise<unknown>) => {
+      const real = kernel.inWorker;
+      return jest
+        .spyOn(kernel, 'inWorker')
+        .mockImplementationOnce(async (...args) => {
+          const answer = await real(...args);
+          await fn();
+          return answer;
+        });
+    };
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('runs once, 10 s after the last click, and a restart picks up what was waiting', async () => {
+      const faces = app.get(FacesService);
+      // Another user's pass was lost in a restart.
+      const other = await addUser();
+      await addFace(wide(0.5), { personName: 'Ana', owner: other });
+      const lost = await addFace(wide(0.5, 0.01), { owner: other });
+      await prisma.user.update({
+        where: { id: other },
+        data: { rematchPending: true },
+      });
+      faces.onModuleInit();
+
+      const pass = jest.spyOn(faces as any, 'rematchPass');
+      const mine = () => pass.mock.calls.filter(([u]) => u === userId).length;
+      const waiting = await addFace(wide(0.5, 0.02));
+      for (const d of [0, 0.01]) {
+        await name(await addFace(wide(0.5, d)), 'Heidi');
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      expect(await pending()).toBe(true);
+      await new Promise((r) => setTimeout(r, 7000)); // 11 s after the first click, 9 after the last
+      expect(mine()).toBe(0);
+      expect(await nameOf(waiting)).toBeNull();
+
+      await new Promise((r) => setTimeout(r, 2500));
+      expect(mine()).toBe(1);
+      expect(await nameOf(waiting)).toBe('Heidi');
+      expect(await nameOf(lost)).toBe('Ana');
+      expect([await pending(), await pending(other)]).toEqual([false, false]);
+    }, 20_000);
+
+    it('never writes over a face named or ignored while it works', async () => {
+      await addFace(wide(0.5), { personName: 'Heidi' });
+      const [named, ignored, free] = [
+        await addFace(wide(0.5, 0.01)),
+        await addFace(wide(0.5, 0.01)),
+        await addFace(wide(0.5, 0.01)),
+      ];
+      // Straight to the database: the pass does not hear about it and goes on to write.
+      whileCalculating(async () => {
+        await prisma.face.update({
+          where: { id: named },
+          data: { personName: 'Su hermana', confirmed: true },
+        });
+        await prisma.face.update({
+          where: { id: ignored },
+          data: { ignored: true },
+        });
+      });
+      expect(await app.get(FacesService).rematch(userId)).toBe(1);
+      expect(await nameOf(named)).toBe('Su hermana');
+      expect(await nameOf(ignored)).toBeNull();
+      expect(await nameOf(free)).toBe('Heidi');
+    });
+
+    it('does not bring back a name the user merged into another while it works', async () => {
+      const faces = app.get(FacesService);
+      await addFace(wide(0.5), { personName: 'Heidy' });
+      const waiting = await addFace(wide(0.5, 0.01));
+      whileCalculating(() =>
+        api('post', '/faces/merge').send({
+          fromPerson: 'Heidy',
+          toPerson: 'Heidi',
+        }),
+      );
+      expect(await faces.rematch(userId)).toBe(0);
+      expect(await nameOf(waiting)).toBeNull();
+      expect(await pending()).toBe(true); // it is scheduled again
+
+      expect(await faces.rematch(userId)).toBe(1);
+      expect(await nameOf(waiting)).toBe('Heidi');
+      expect(await pending()).toBe(false);
+    });
+
+    it('two passes asked at once never overlap', async () => {
+      const faces = app.get(FacesService);
+      await addFace(wide(0.5), { personName: 'Heidi' });
+      const waiting = await addFace(wide(0.5, 0.01));
+      let running = 0;
+      let most = 0;
+      const real = (faces as any).rematchPass.bind(faces);
+      jest.spyOn(faces as any, 'rematchPass').mockImplementation((id) => {
+        most = Math.max(most, ++running);
+        return real(id).finally(() => running--);
+      });
+      expect(
+        await Promise.all([faces.rematch(userId), faces.rematch(userId)]),
+      ).toEqual([1, 1]);
+      expect(most).toBe(1);
+      expect(await nameOf(waiting)).toBe('Heidi');
+    });
+
+    it('a worker that dies names nothing, leaves the pass pending and blocks nothing after it', async () => {
+      const faces = app.get(FacesService);
+      for (const d of [0, 0.01, 0.02]) {
+        await addFace(wide(0.1, d), { personName: 'Heidi' });
+        await addFace(wide(0.5, d), { personName: 'Dante' });
+      }
+      const misnamed = await addFace(wide(0.5, 0.01), { personName: 'Heidi' });
+      const waiting = await addFace(wide(0.1, 0.01));
+      await prisma.user.update({
+        where: { id: userId },
+        data: { rematchPending: true },
+      });
+      const dies = () =>
+        jest
+          .spyOn(kernel, 'inWorker')
+          .mockRejectedValueOnce(new Error('worker died'));
+
+      dies();
+      expect(await faces.rematch(userId)).toBe(0);
+      expect(await nameOf(waiting)).toBeNull();
+      expect(await pending()).toBe(true);
+      expect(await faces.rematch(userId)).toBe(1);
+      expect(await nameOf(waiting)).toBe('Heidi');
+
+      dies(); // An error, not an empty list that says there is nothing to check.
+      await api('get', '/faces/doubtful').expect(500);
+      const { body } = await api('get', '/faces/doubtful').expect(200);
+      expect(body.map((f: any) => [f.id, f.suggestion])).toEqual([
+        [misnamed, 'Dante'],
+      ]);
+    });
+
+    it('a rescan that changes the measure of a named face is noticed', async () => {
+      const heidi = await addFace(enc(HEIDI), { personName: 'Heidi' });
+      const { photoId } = await prisma.face.findUniqueOrThrow({
+        where: { id: heidi },
+      });
+      const waiting = await addFace(wide(0.5, 0.1));
+      const suggested = async () =>
+        (await api('get', '/faces/unconfirmed').expect(200)).body.map(
+          (f: any) => [f.id, f.suggestions.map((x: any) => x.personName)],
+        );
+      expect(await suggested()).toEqual([[waiting, []]]);
+      await api('post', '/faces/ingest')
+        .send({
+          results: [{ photoId, faces: [{ encoding: wide(0.5), ...box }] }],
+        })
+        .expect(200);
+      expect(await suggested()).toEqual([[waiting, ['Heidi']]]);
+    });
   });
 });

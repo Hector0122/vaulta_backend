@@ -27,7 +27,7 @@ describe('nearestMeans', () => {
       Int32Array.from(photoOf),
     ] as const;
 
-  it('ranks people exactly like rankPeople', () => {
+  it('ranks people exactly like rankPeople, to the last digit', () => {
     const queries = Array.from({ length: 10 }, vec);
     const means = nearestMeans(
       shared(queries, DIM),
@@ -38,13 +38,8 @@ describe('nearestMeans', () => {
       NEAREST,
     );
     queries.forEach((q, i) => {
-      const got = rankFromMeans(means.subarray(i * 3, i * 3 + 3), names);
-      const want = rankPeople(q, people);
-      expect(got.map((r) => r.personName)).toEqual(
-        want.map((r) => r.personName),
-      );
-      got.forEach((r, k) =>
-        expect(r.distance).toBeCloseTo(want[k].distance, 5),
+      expect(rankFromMeans(means.subarray(i * 3, i * 3 + 3), names)).toEqual(
+        rankPeople(q, people),
       );
     });
   });
@@ -64,9 +59,7 @@ describe('nearestMeans', () => {
       'Ana',
     );
     const others = people.filter((p) => p.personName !== 'Ana');
-    expect(rankFromMeans(means, names).map((r) => r.distance)).toEqual(
-      rankPeople(q, others).map((r) => expect.closeTo(r.distance, 5)),
-    );
+    expect(rankFromMeans(means, names)).toEqual(rankPeople(q, others));
   });
 
   it('gives the same result in a worker', async () => {
@@ -81,5 +74,19 @@ describe('nearestMeans', () => {
     expect([...(await inWorker(nearestMeans, ...args))]).toEqual([
       ...nearestMeans(...args),
     ]);
+  });
+});
+
+describe('inWorker', () => {
+  it('rejects when the function throws', async () => {
+    await expect(
+      inWorker(() => {
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+  });
+
+  it('rejects when the worker ends without an answer, even with code 0', async () => {
+    await expect(inWorker(() => process.exit(0))).rejects.toThrow('no answer');
   });
 });
