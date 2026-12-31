@@ -13,6 +13,8 @@ model User {
   password      String
   refreshToken  String?
   createdAt     DateTime @default(now())
+  /// Automatic face naming is waiting or halfway; it is picked up again if the server restarts.
+  rematchPending Boolean @default(false)
 
   photos    Photo[]
   albums    Album[]

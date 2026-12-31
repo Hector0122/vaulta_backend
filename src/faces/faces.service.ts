@@ -10,12 +10,17 @@ import * as os from 'os';
 
 import { FACE_DETECT_CONCURRENCY } from '../common/constants';
 import {
-  betterName,
+  NEAREST,
+  decideMatch,
   limitsFor,
   mapYielding,
   matchPerson,
+  rankFromMeans,
   rankPeople,
+  type KnownPerson,
+  type Ranked,
 } from './match';
+import { inWorker, nearestMeans, shared } from './kernel';
 import {
   GROUP_LIMIT,
   MIN_GROUP,
@@ -30,6 +35,23 @@ const UNTOUCHED = { personName: null, confirmed: false, ignored: false };
 // Paused by default: names given while the app showed whole photos mixed people under one name,
 // and naming from the closest faces spreads those mistakes. Matches are still offered as suggestions.
 const autoName = (): boolean => process.env.FACE_AUTO_NAME === 'true';
+/** Measure size of the new engine; only its faces go through the workers. */
+const DIM = 512;
+/** Workers per heavy job: the server must keep a core for the requests. */
+const WORKERS = Math.max(1, Math.min(4, os.availableParallelism() - 1));
+/** Automatic naming runs this long after the last face the user names: one pass, not one per click. */
+const REMATCH_DELAY_MS = 10_000;
+
+/** The user's named faces, packed for the workers. Rebuilt only when a name changes (`key`). */
+interface Known {
+  key: string;
+  people: KnownPerson[];
+  names: string[];
+  refs: Float64Array;
+  refPerson: Int32Array;
+  refPhoto: Int32Array;
+  photoIndex: Map<string, number>;
+}
 
 export interface DetectedFace {
   encoding: number[];
@@ -121,6 +143,7 @@ export class FacesService implements OnModuleInit {
         `Face detection models not available: ${this._error}. Face features disabled.`,
       );
     }
+    void this.resumeRematch();
   }
 
   get ready(): boolean {
@@ -459,7 +482,7 @@ export class FacesService implements OnModuleInit {
   ): Promise<{ processed: number; facesFound: number }> {
     let processed = 0;
     let facesFound = 0;
-    const { people } = await this.getConfirmedEncodings(userId);
+    const { people } = await this.knownPeople(userId);
 
     for (const result of results) {
       await this.prisma.$transaction(async (tx) => {
@@ -657,10 +680,12 @@ export class FacesService implements OnModuleInit {
       take: 200,
     });
 
-    const { people } = await this.getConfirmedEncodings(userId);
-    const suggested = await mapYielding(faces, (f) =>
-      rankPeople(f.encoding as number[], people)
-        .filter((r) => r.distance < limitsFor(f.encoding as number[]).suggest)
+    const encodings = faces.map((f) => f.encoding as number[]);
+    const suggested = (
+      await this.rankMany(await this.knownPeople(userId), encodings)
+    ).map((ranked, i) =>
+      ranked
+        .filter((r) => r.distance < limitsFor(encodings[i]).suggest)
         .slice(0, 3),
     );
 
@@ -690,9 +715,85 @@ export class FacesService implements OnModuleInit {
     return results;
   }
 
+  /** Per user: the last "Nombres dudosos" list and the names it was worked out with. */
+  private doubtCache = new Map<
+    string,
+    {
+      key: string;
+      faces: (Box & {
+        id: string;
+        photoId: string;
+        personName: string;
+        suggestion: string | null;
+        photo: { s3Key: string };
+      })[];
+    }
+  >();
+  private doubting = new Map<string, Promise<void>>();
+
+  /** Works the doubtful list out again; one run per user at a time. Rejects if it cannot. */
+  private findDoubts(userId: string): Promise<void> {
+    const running = this.doubting.get(userId);
+    if (running) return running;
+    const run = (async () => {
+      const known = await this.knownPeople(userId);
+      const faces = await this.prisma.face.findMany({
+        where: {
+          photo: { userId, deletedAt: null, private: false },
+          personName: { not: null },
+          ignored: false,
+          checked: false,
+        },
+        select: {
+          id: true,
+          photoId: true,
+          personName: true,
+          encoding: true,
+          boxX: true,
+          boxY: true,
+          boxWidth: true,
+          boxHeight: true,
+          photo: { select: { s3Key: true } },
+        },
+      });
+      const fresh = faces.filter(
+        (f) => (f.encoding as number[]).length === DIM,
+      );
+      const ranked = await this.rankMany(
+        known,
+        fresh.map((f) => f.encoding as number[]),
+        fresh.map((f) => f.photoId),
+      );
+      const looksLike = new Map(
+        fresh.map((f, i) => {
+          const [top] = ranked[i];
+          const other =
+            top &&
+            top.personName !== f.personName &&
+            top.distance < limitsFor(f.encoding as number[]).suggest;
+          return [f.id, other ? top.personName : undefined];
+        }),
+      );
+      this.doubtCache.set(userId, {
+        key: known.key,
+        // Old-engine faces the new engine found nothing under: maybe not a face (suggestion null).
+        faces: faces.flatMap(({ encoding, ...f }) => {
+          const fromNew = (encoding as number[]).length === DIM;
+          const suggestion = fromNew ? looksLike.get(f.id) : null;
+          return suggestion === undefined
+            ? []
+            : [{ ...f, personName: f.personName as string, suggestion }];
+        }),
+      });
+    })().finally(() => this.doubting.delete(userId));
+    this.doubting.set(userId, run);
+    return run;
+  }
+
   /**
    * Named faces the engine doubts, not yet checked by the user: `suggestion` is who the face looks
    * more like; null means an old-engine face the new engine found nothing under (maybe not a face).
+   * Served from the last run; when names changed since, a new run starts in the background.
    */
   async getDoubtful(userId: string): Promise<
     {
@@ -704,51 +805,42 @@ export class FacesService implements OnModuleInit {
       box: Box;
     }[]
   > {
-    const faces = (
-      await this.prisma.face.findMany({
-        where: {
-          photo: { userId, deletedAt: null, private: false },
-          personName: { not: null },
-          ignored: false,
-        },
-        select: {
-          id: true,
-          photoId: true,
-          personName: true,
-          encoding: true,
-          checked: true,
-          boxX: true,
-          boxY: true,
-          boxWidth: true,
-          boxHeight: true,
-          photo: { select: { s3Key: true } },
-        },
-      })
-    ).map((f) => ({
-      ...f,
-      personName: f.personName as string,
-      encoding: f.encoding as number[],
-    }));
-    const NEW_ENGINE = 512;
-    const doubts = await mapYielding(faces, (f) => {
-      if (f.checked) return undefined;
-      if (f.encoding.length !== NEW_ENGINE) return null;
-      return betterName(f, faces);
-    });
+    const known = await this.knownPeople(userId);
+    if (!this.doubtCache.has(userId)) await this.findDoubts(userId);
+    else if (this.doubtCache.get(userId)!.key !== known.key)
+      this.findDoubts(userId).catch((e) =>
+        this.logger.error(`Doubtful names failed: ${e}`),
+      );
+    const cache = this.doubtCache.get(userId)!;
+    // Faces answered since (renamed, checked, ignored, deleted) leave the list right away.
+    const now = new Map(
+      (
+        await this.prisma.face.findMany({
+          where: {
+            id: { in: cache.faces.map((f) => f.id) },
+            photo: { userId, deletedAt: null, private: false },
+            ignored: false,
+            checked: false,
+          },
+          select: { id: true, personName: true },
+        })
+      ).map((f) => [f.id, f.personName]),
+    );
     return Promise.all(
-      faces.flatMap((f, i) =>
-        doubts[i] === undefined
-          ? []
-          : [
-              this.faceCrop(f).then((crop) => ({
-                id: f.id,
-                photoId: f.photoId,
-                personName: f.personName,
-                suggestion: doubts[i] as string | null,
-                ...crop,
-              })),
-            ],
-      ),
+      cache.faces
+        .filter(
+          (f) =>
+            now.get(f.id) === f.personName &&
+            // A person merged into another since is not offered.
+            (f.suggestion === null || known.names.includes(f.suggestion)),
+        )
+        .map(async (f) => ({
+          id: f.id,
+          photoId: f.photoId,
+          personName: f.personName,
+          suggestion: f.suggestion,
+          ...(await this.faceCrop(f)),
+        })),
     );
   }
 
@@ -857,14 +949,18 @@ export class FacesService implements OnModuleInit {
         })
       ).map((f) => [f.id, f]),
     );
-    const { people } = await this.getConfirmedEncodings(userId);
-    const suggestions = await mapYielding(groups, (g) => {
-      const c = centroid(
+    const centroids = groups.map((g) =>
+      centroid(
         g.slice(0, SAMPLE).map((id) => sample.get(id)!.encoding as number[]),
-      );
-      const [top] = rankPeople(c, people);
-      return top && top.distance < limitsFor(c).suggest ? top.personName : null;
-    });
+      ),
+    );
+    const suggestions = (
+      await this.rankMany(await this.knownPeople(userId), centroids)
+    ).map(([top], i) =>
+      top && top.distance < limitsFor(centroids[i]).suggest
+        ? top.personName
+        : null,
+    );
     return {
       ready: true,
       updating: this.grouping.has(userId),
@@ -920,13 +1016,13 @@ export class FacesService implements OnModuleInit {
     ids: string[],
     data: { personName?: string; ignored?: boolean },
   ): Promise<{ updated: number }> {
+    await this.namesEdited(userId, !!data.personName);
     const { count } = await this.prisma.face.updateMany({
       where: { id: { in: ids }, photo: { userId } },
       data: data.personName
         ? { personName: data.personName, confirmed: true }
         : { ignored: true },
     });
-    if (data.personName) void this.rematch(userId);
     return { updated: count };
   }
 
@@ -1005,6 +1101,7 @@ export class FacesService implements OnModuleInit {
 
     if (!face || face.photo.userId !== userId) return null;
 
+    await this.namesEdited(userId, !!(data.confirmed && data.personName));
     const updated = await this.prisma.face.update({
       where: { id: faceId },
       data: {
@@ -1019,7 +1116,6 @@ export class FacesService implements OnModuleInit {
 
     let suggestedTag: string | null = null;
     if (data.confirmed && data.personName) {
-      void this.rematch(userId);
       const photo = await this.prisma.photo.findUnique({
         where: { id: face.photo.id },
         select: { tags: true },
@@ -1048,6 +1144,7 @@ export class FacesService implements OnModuleInit {
     const where: any = { photoId };
     if (personName) where.personName = personName;
 
+    await this.namesEdited(userId);
     const { count } = await this.prisma.face.deleteMany({ where });
     return { deleted: count };
   }
@@ -1057,6 +1154,7 @@ export class FacesService implements OnModuleInit {
     fromPerson: string,
     toPerson: string,
   ): Promise<number> {
+    await this.namesEdited(userId);
     const result = await this.prisma.face.updateMany({
       where: {
         photo: { userId },
@@ -1125,6 +1223,7 @@ export class FacesService implements OnModuleInit {
     );
   }
 
+  /** Every unnamed face, 500 at a time; fn returns false to stop. */
   private async eachUnnamedBatch(
     userId: string,
     fn: (
@@ -1134,7 +1233,7 @@ export class FacesService implements OnModuleInit {
         encoding: unknown;
         photo: { thumbS3Key: string | null; s3Key: string };
       })[],
-    ) => Promise<void>,
+    ) => Promise<void | false>,
   ): Promise<void> {
     let after: string | undefined;
     for (;;) {
@@ -1159,7 +1258,7 @@ export class FacesService implements OnModuleInit {
       });
       if (batch.length === 0) return;
       after = batch[batch.length - 1].id;
-      await fn(batch);
+      if ((await fn(batch)) === false) return;
     }
   }
 
@@ -1170,7 +1269,7 @@ export class FacesService implements OnModuleInit {
 
   /**
    * Names the faces waiting for review that clearly belong to someone already named.
-   * One pass at a time per user; a call during a pass runs another right after.
+   * One pass at a time per user; a call during a pass stops it and starts over with today's names.
    */
   // shortcut: every pass compares all unnamed faces with all named ones; make it incremental if a pass takes minutes.
   rematch(userId: string): Promise<number> {
@@ -1180,6 +1279,8 @@ export class FacesService implements OnModuleInit {
       running.again = true;
       return running.done;
     }
+    clearTimeout(this.rematchTimers.get(userId));
+    this.rematchTimers.delete(userId);
     const state = { again: false, done: Promise.resolve(0) };
     state.done = this.rematchPass(userId)
       .catch((err: Error) => {
@@ -1194,27 +1295,192 @@ export class FacesService implements OnModuleInit {
     return state.done;
   }
 
-  private async rematchPass(userId: string): Promise<number> {
-    const { people } = await this.getConfirmedEncodings(userId);
-    if (people.length === 0) return 0;
-    let named = 0;
-    await this.eachUnnamedBatch(userId, async (batch) => {
-      const names = await mapYielding(batch, (f) =>
-        matchPerson(f.encoding as number[], people),
-      );
-      const idsByName = new Map<string, string[]>();
-      batch.forEach((f, i) => {
-        const name = names[i];
-        if (name) idsByName.set(name, [...(idsByName.get(name) ?? []), f.id]);
-      });
-      for (const [personName, ids] of idsByName) {
-        const { count } = await this.prisma.face.updateMany({
-          where: { id: { in: ids }, ...UNTOUCHED },
-          data: { personName, confirmed: true },
-        });
-        named += count;
-      }
+  private rematchTimers = new Map<string, NodeJS.Timeout>();
+
+  /**
+   * Call before writing any change the user makes to names. Naming starts automatic naming once the
+   * user stops for a moment (the pass takes minutes of CPU). Any other change only matters to a pass
+   * already running: it works with the names from before, so it stops and runs again.
+   */
+  private async namesEdited(userId: string, naming = false): Promise<void> {
+    if (!autoName()) return;
+    if (
+      !naming &&
+      !this.rematching.has(userId) &&
+      !this.rematchTimers.has(userId)
+    )
+      return;
+    this.scheduleRematch(userId);
+    // Kept in the database so a restart before the pass ends does not lose it (resumeRematch).
+    await this.prisma.user.updateMany({
+      where: { id: userId, rematchPending: false },
+      data: { rematchPending: true },
     });
+  }
+
+  private scheduleRematch(userId: string): void {
+    clearTimeout(this.rematchTimers.get(userId));
+    const timer = setTimeout(() => void this.rematch(userId), REMATCH_DELAY_MS);
+    timer.unref();
+    this.rematchTimers.set(userId, timer);
+  }
+
+  /** On start: the passes a restart left waiting or halfway. */
+  private async resumeRematch(): Promise<void> {
+    if (!autoName()) return;
+    try {
+      const users = await this.prisma.user.findMany({
+        where: { rematchPending: true },
+        select: { id: true },
+      });
+      for (const { id } of users) this.scheduleRematch(id);
+    } catch (e) {
+      this.logger.error(`Could not resume automatic naming: ${e}`);
+    }
+  }
+
+  /**
+   * A fingerprint of the user's names: changes whenever a named face is added, renamed or dropped,
+   * or a rescan gives it the other engine's measure (its size changes).
+   */
+  private async namesKey(userId: string): Promise<string> {
+    const [r] = await this.prisma.$queryRaw<{ n: bigint; h: bigint | null }[]>`
+      SELECT count(*) AS n, sum(hashtext(f.id || ':' || pg_column_size(f.encoding) || ':' || f."personName"))::bigint AS h
+      FROM "Face" f JOIN "Photo" p ON p.id = f."photoId"
+      WHERE p."userId" = ${userId} AND p."deletedAt" IS NULL AND NOT p.private
+        AND f."personName" IS NOT NULL AND f.confirmed AND NOT f.ignored`;
+    return `${r.n}:${r.h}`;
+  }
+
+  private known = new Map<string, Known>();
+
+  /** The user's confirmed named faces (as getConfirmedEncodings), kept in memory until a name changes. */
+  private async knownPeople(userId: string): Promise<Known> {
+    const key = await this.namesKey(userId);
+    const hit = this.known.get(userId);
+    if (hit?.key === key) return hit;
+    const faces = await this.prisma.face.findMany({
+      where: {
+        photo: { userId, deletedAt: null, private: false },
+        personName: { not: null },
+        confirmed: true,
+        ignored: false,
+      },
+      select: { personName: true, encoding: true, photoId: true },
+    });
+    const byName = new Map<string, number[][]>();
+    for (const f of faces) {
+      const name = f.personName as string;
+      byName.set(name, [...(byName.get(name) ?? []), f.encoding as number[]]);
+    }
+    const names = [...byName.keys()];
+    const fresh = faces.filter((f) => (f.encoding as number[]).length === DIM);
+    const photoIndex = new Map<string, number>();
+    for (const f of fresh)
+      if (!photoIndex.has(f.photoId))
+        photoIndex.set(f.photoId, photoIndex.size);
+    const known: Known = {
+      key,
+      people: names.map((personName) => ({
+        personName,
+        encodings: byName.get(personName)!,
+      })),
+      names,
+      refs: shared(
+        fresh.map((f) => f.encoding as number[]),
+        DIM,
+      ),
+      refPerson: Int32Array.from(fresh, (f) =>
+        names.indexOf(f.personName as string),
+      ),
+      refPhoto: Int32Array.from(fresh, (f) => photoIndex.get(f.photoId)!),
+      photoIndex,
+    };
+    this.known.set(userId, known);
+    return known;
+  }
+
+  /**
+   * rankPeople for many faces at once; the new engine's are worked out in workers. With photoIds,
+   * faces of the same photo are not compared (a face must not vouch for itself).
+   */
+  private async rankMany(
+    known: Known,
+    encodings: number[][],
+    photoIds?: string[],
+  ): Promise<Ranked[][]> {
+    const out = await mapYielding(encodings, (e) =>
+      e.length === DIM ? [] : rankPeople(e, known.people),
+    );
+    const idx = encodings.flatMap((e, i) => (e.length === DIM ? [i] : []));
+    if (idx.length === 0 || known.refPerson.length === 0) return out;
+    const people = known.names.length;
+    const q = shared(
+      idx.map((i) => encodings[i]),
+      DIM,
+    );
+    const qPhoto = Int32Array.from(idx, (i) =>
+      photoIds ? (known.photoIndex.get(photoIds[i]) ?? -2) : -1,
+    );
+    const parts = Math.min(WORKERS, Math.ceil(idx.length / 200));
+    const per = Math.ceil(idx.length / parts);
+    const chunks = await Promise.all(
+      Array.from({ length: parts }, (_, c) =>
+        inWorker(
+          nearestMeans,
+          q.subarray(c * per * DIM, (c + 1) * per * DIM),
+          qPhoto.slice(c * per, (c + 1) * per),
+          known.refs,
+          known.refPerson,
+          known.refPhoto,
+          people,
+          DIM,
+          NEAREST,
+        ),
+      ),
+    );
+    chunks.forEach((means, c) => {
+      for (let j = 0; j * people < means.length; j++)
+        out[idx[c * per + j]] = rankFromMeans(
+          means.subarray(j * people, (j + 1) * people),
+          known.names,
+        );
+    });
+    return out;
+  }
+
+  private async rematchPass(userId: string): Promise<number> {
+    const known = await this.knownPeople(userId);
+    // The user changed names since `known` was read: writing them would bring back what they corrected.
+    const outdated = () =>
+      this.rematchTimers.has(userId) || !!this.rematching.get(userId)?.again;
+    let named = 0;
+    if (known.names.length > 0)
+      await this.eachUnnamedBatch(userId, async (batch) => {
+        if (outdated()) return false;
+        const encodings = batch.map((f) => f.encoding as number[]);
+        const names = (await this.rankMany(known, encodings)).map((r, i) =>
+          decideMatch(r, encodings[i]),
+        );
+        const idsByName = new Map<string, string[]>();
+        batch.forEach((f, i) => {
+          const name = names[i];
+          if (name) idsByName.set(name, [...(idsByName.get(name) ?? []), f.id]);
+        });
+        for (const [personName, ids] of idsByName) {
+          if (outdated()) return false;
+          const { count } = await this.prisma.face.updateMany({
+            where: { id: { in: ids }, ...UNTOUCHED },
+            data: { personName, confirmed: true },
+          });
+          named += count;
+        }
+      });
+    if (!outdated())
+      await this.prisma.user.updateMany({
+        where: { id: userId, rematchPending: true },
+        data: { rematchPending: false },
+      });
     if (named > 0)
       this.logger.log(`Face rematch named ${named} faces for user ${userId}`);
     return named;
