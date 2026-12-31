@@ -17,7 +17,7 @@ export const limitsFor = (encoding: number[]) =>
   LIMITS[encoding.length] ?? LIMITS[128];
 const MATCH_RATIO = 1.2;
 /** How many of a person's closest faces are averaged; more than one so a single wrong name does not spread. */
-const NEAREST = 3;
+export const NEAREST = 3;
 
 export interface KnownPerson {
   personName: string;
@@ -71,10 +71,29 @@ export function matchPerson(
   encoding: number[],
   people: KnownPerson[],
 ): string | undefined {
-  const [best, second] = rankPeople(encoding, people);
+  return decideMatch(rankPeople(encoding, people), encoding);
+}
+
+/** matchPerson's rule on an already ranked list: close enough, and clearly closer than the next one. */
+export function decideMatch(
+  ranked: Ranked[],
+  encoding: number[],
+): string | undefined {
+  const [best, second] = ranked;
   if (!best || best.distance >= limitsFor(encoding).match) return undefined;
   if (second && second.distance / best.distance < MATCH_RATIO) return undefined;
   return best.personName;
+}
+
+/** One row of kernel.ts nearestMeans (a distance per person, same order as `names`) as rankPeople returns it. */
+export function rankFromMeans(
+  row: ArrayLike<number>,
+  names: string[],
+): Ranked[] {
+  return names
+    .map((personName, p) => ({ personName, distance: row[p] }))
+    .filter((r) => Number.isFinite(r.distance))
+    .sort((a, b) => a.distance - b.distance);
 }
 
 export interface NamedFace {
